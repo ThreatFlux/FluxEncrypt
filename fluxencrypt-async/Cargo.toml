@@ -28,7 +28,7 @@ anyhow = { workspace = true }
 log = { workspace = true }
 
 # Utilities
-pin-project-lite = "0.2.18"
+pin-project-lite = "0.2.19"
 
 [dev-dependencies]
 tokio-test = "0.4.6"
