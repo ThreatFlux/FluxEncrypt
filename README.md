@@ -232,7 +232,7 @@ fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --input large-fi
 
 The CLI is also published to the GitHub Container Registry as
 `ghcr.io/threatflux/fluxencrypt` for `linux/amd64` and `linux/arm64`. Each
-release is tagged with its version (for example `0.7.11`); `0.7`, `0` and
+release is tagged with its version (for example `0.8.5`); `0.8`, `0` and
 `latest` point at the newest release of their line. `main` and the short
 commit SHA follow the `main` branch. A tag is applied only after every
 platform passed its smoke test and its Trivy scan and the image was signed
@@ -242,21 +242,21 @@ the CLI:
 
 ```bash
 # Verify the signature of a release image
-cosign verify ghcr.io/threatflux/fluxencrypt:0.7 \
+cosign verify ghcr.io/threatflux/fluxencrypt:0.8.5 \
   --certificate-identity-regexp '^https://github\.com/ThreatFlux/FluxEncrypt/\.github/workflows/docker\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
 # Generate keys and encrypt a file in the current directory
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
-  ghcr.io/threatflux/fluxencrypt:0.7 keygen --output-dir ./keys
+  ghcr.io/threatflux/fluxencrypt:0.8.5 keygen --output-dir ./keys
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
-  ghcr.io/threatflux/fluxencrypt:0.7 encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc
+  ghcr.io/threatflux/fluxencrypt:0.8.5 encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc
 ```
 
 The [Compose example](docker/docker-compose.yml) defaults to
-`ghcr.io/threatflux/fluxencrypt:0.8.1@sha256:2f76bdca0c31b83217d9dd35ac9a66010b8cf0bb2713f8f4090b6cba2468c9ec`,
+`ghcr.io/threatflux/fluxencrypt:0.8.5@sha256:ad807a8e6325bb423103c103c995f237bf59e58ea9b4c699617a989507555053`,
 the verified multi-platform release index for source
-`c4a0e7744649e14a929eef67bce336e0cb2cd072`. The [0.8.1 image delivery](https://github.com/ThreatFlux/FluxEncrypt/actions/runs/43357182449)
+`d2dc9bff3d3ede8ddb1125095dbd9f1fd721d55c`. The [0.8.5 image delivery](https://github.com/ThreatFlux/FluxEncrypt/actions/runs/47260119938)
 records both-platform smoke tests, scans, SBOMs, signing and publication.
 The [dated release and scan evidence](docs/security/dependency-security-rollup.md#released-image-and-consumer-status-2026-10-31)
 retains the 2026-10-31 checkpoint and its scanner limits. Run from `docker/`:

@@ -12,7 +12,7 @@
 # Alpine is local-build-only; no published GHCR Alpine tag is assumed.
 services:
   fluxencrypt:
-    image: "${FLUXENCRYPT_IMAGE:-ghcr.io/threatflux/fluxencrypt:0.8.1@sha256:2f76bdca0c31b83217d9dd35ac9a66010b8cf0bb2713f8f4090b6cba2468c9ec}"
+    image: "${FLUXENCRYPT_IMAGE:-ghcr.io/threatflux/fluxencrypt:0.8.5@sha256:ad807a8e6325bb423103c103c995f237bf59e58ea9b4c699617a989507555053}"
     container_name: fluxencrypt
     user: "${FLUXENCRYPT_UID:-65532}:${FLUXENCRYPT_GID:-65532}"
     volumes:
