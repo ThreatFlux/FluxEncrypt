@@ -27,7 +27,7 @@ aws-lc-rs = "1.19.0"
 # PKCS#8/digest/RNG traits are accessed through reexports, not redundant legacy
 # direct dependencies. Private RSA operations use the AWS-LC backend above.
 rsa = { version = "0.10.0", features = ["pkcs5", "getrandom"] }
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 # Encoding and serialization
