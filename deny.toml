@@ -10,6 +10,8 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
+# Keep the full dependency graph in scope across cargo-deny versions.
+unmaintained = "all"
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [

@@ -1,12 +1,12 @@
 # FluxEncrypt has no system TLS/DNS dependency: ring and Rust RSA are linked
 # into a static PIE. Use Alpine's maintained musl archive, not Rust's bundled
 # CRT, and prove the selected libc from the linker map on every architecture.
-FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 
-ENV RUST_VERSION=1.100.0
-RUN rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy --component rustfmt && \
-    rustup default 1.100.0 && \
-    rustc --version | grep -E '^rustc 1\.100\.0 ' && \
+ENV RUST_VERSION=1.100.1
+RUN rustup toolchain install 1.100.1 --profile minimal --no-self-update --component clippy --component rustfmt && \
+    rustup default 1.100.1 && \
+    rustc --version | grep -E '^rustc 1\.100\.1 ' && \
     cargo --version
 RUN apk add --no-cache build-base binutils cmake perl tini-static
 WORKDIR /app

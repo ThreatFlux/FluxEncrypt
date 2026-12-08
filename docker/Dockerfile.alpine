@@ -1,10 +1,10 @@
 # Stable upstream images are pinned to their multi-platform manifest digests.
-FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 
-ENV RUST_VERSION=1.100.0
-RUN rustup toolchain install 1.100.0 --profile minimal --no-self-update --component clippy --component rustfmt && \
-    rustup default 1.100.0 && \
-    rustc --version | grep -E '^rustc 1\.100\.0 ' && \
+ENV RUST_VERSION=1.100.1
+RUN rustup toolchain install 1.100.1 --profile minimal --no-self-update --component clippy --component rustfmt && \
+    rustup default 1.100.1 && \
+    rustc --version | grep -E '^rustc 1\.100\.1 ' && \
     cargo --version
 # Distribution packages receive security updates during builds.
 RUN apk add --no-cache build-base cmake perl pkgconfig
@@ -21,7 +21,7 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 RUN cargo build --locked --release --package fluxencrypt-cli --all-features
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 RUN apk add --no-cache ca-certificates libgcc && adduser -D fluxencrypt
 COPY --from=builder /app/target/release/fluxencrypt-cli /usr/local/bin/fluxencrypt-cli
 RUN mkdir -p /data && chown fluxencrypt:fluxencrypt /data

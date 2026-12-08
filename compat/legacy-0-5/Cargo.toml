@@ -9,4 +9,4 @@ publish = false
 [dependencies]
 fluxencrypt-current = { package = "fluxencrypt", path = "../../fluxencrypt" }
 fluxencrypt-legacy = { package = "fluxencrypt", version = "=0.5.0" }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
