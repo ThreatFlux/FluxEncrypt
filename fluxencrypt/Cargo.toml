@@ -45,6 +45,7 @@ hex = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 hex = { workspace = true }
+hpke = { version = "=0.15.2", default-features = false, features = ["aes", "alloc", "mlkem", "nistp"] }
 tempfile = { workspace = true }
 env_logger = { workspace = true }
 
