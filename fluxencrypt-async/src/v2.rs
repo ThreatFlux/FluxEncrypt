@@ -139,6 +139,7 @@ where
                 _ = input_tx.closed() => return Ok::<(), io::Error>(()),
                 result = reader.read(&mut chunk) => match result {
                     Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         let _ = input_tx.send(Err(error)).await;
                         return Ok(());
@@ -459,6 +460,94 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct InterruptedReader {
+        bytes: Vec<u8>,
+        offset: usize,
+        split_at: usize,
+        interrupted: bool,
+    }
+
+    impl InterruptedReader {
+        fn new(bytes: Vec<u8>, split_at: usize) -> Self {
+            assert!(split_at > 0 && split_at < bytes.len());
+            Self {
+                bytes,
+                offset: 0,
+                split_at,
+                interrupted: false,
+            }
+        }
+    }
+
+    impl AsyncRead for InterruptedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if !this.interrupted && this.offset == this.split_at {
+                this.interrupted = true;
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            let end = if this.interrupted {
+                this.bytes.len()
+            } else {
+                this.split_at
+            };
+            let length = (end - this.offset).min(buf.remaining());
+            buf.put_slice(&this.bytes[this.offset..this.offset + length]);
+            this.offset += length;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn async_v2_encrypt_retries_interrupted_read_without_truncating() {
+        let keypair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+        let cipher = AsyncV2Cipher::default();
+        let plaintext = b"prefix and suffix after an interrupted read".to_vec();
+        let (encrypted_writer, mut encrypted_reader) = tokio::io::duplex(1_000_000);
+        let count = tokio::time::timeout(
+            Duration::from_secs(5),
+            cipher.encrypt_stream_async(
+                &[keypair.public_key().clone()],
+                InterruptedReader::new(plaintext.clone(), 6),
+                encrypted_writer,
+            ),
+        )
+        .await
+        .expect("interrupted read must not stall the input pump")
+        .unwrap();
+        assert_eq!(count, plaintext.len() as u64);
+
+        let mut encrypted = Vec::new();
+        encrypted_reader.read_to_end(&mut encrypted).await.unwrap();
+        assert_eq!(
+            V2Cipher::default()
+                .decrypt_blob(keypair.private_key(), &encrypted)
+                .unwrap(),
+            plaintext
+        );
+
+        let (plaintext_writer, mut plaintext_reader) = tokio::io::duplex(1_000_000);
+        let decrypted_count = tokio::time::timeout(
+            Duration::from_secs(5),
+            cipher.decrypt_stream_async(
+                keypair.private_key(),
+                InterruptedReader::new(encrypted, 7),
+                plaintext_writer,
+            ),
+        )
+        .await
+        .expect("interrupted read must not stall decryption")
+        .unwrap();
+        assert_eq!(decrypted_count, plaintext.len() as u64);
+        let mut recovered = Vec::new();
+        plaintext_reader.read_to_end(&mut recovered).await.unwrap();
+        assert_eq!(recovered, plaintext);
     }
 
     #[tokio::test]
