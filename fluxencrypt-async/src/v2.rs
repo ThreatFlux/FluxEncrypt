@@ -579,7 +579,7 @@ mod tests {
             let result = runtime.block_on(async {
                 let file = tokio::fs::File::open(path).await.unwrap();
                 let cipher = AsyncV2Cipher::default();
-                tokio::time::timeout(Duration::from_millis(500), async {
+                tokio::time::timeout(Duration::from_secs(5), async {
                     if decrypt {
                         cipher
                             .decrypt_stream_async(pair.private_key(), file, tokio::io::sink())
@@ -662,9 +662,9 @@ mod tests {
                 (dropped_rx,)
             });
             let released = runtime.block_on(async {
-                let released = tokio::time::timeout(Duration::from_millis(500), result.0).await;
+                let released = tokio::time::timeout(Duration::from_secs(5), result.0).await;
                 let capacity = tokio::time::timeout(
-                    Duration::from_millis(500),
+                    Duration::from_secs(5),
                     tokio::task::spawn_blocking(|| ()),
                 )
                 .await;

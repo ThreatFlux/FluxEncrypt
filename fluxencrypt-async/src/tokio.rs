@@ -122,7 +122,10 @@ impl AsyncHybridCipher {
         Ok(stream_state.total_processed)
     }
 
-    /// Decrypt data from an async reader and write to an async writer
+    /// Decrypt a current length-framed RSA stream from an async reader.
+    ///
+    /// For one-chunk ciphertext from the pre-framing async writer, use
+    /// decrypt_legacy_unframed_stream_async explicitly.
     ///
     /// # Arguments
     /// * `private_key` - The RSA private key to decrypt with
@@ -180,6 +183,65 @@ impl AsyncHybridCipher {
 
         writer.flush().await?;
         Ok(stream_state.total_processed)
+    }
+
+    /// Decrypt one unframed RSA ciphertext written by the pre-framing async writer.
+    ///
+    /// The published v0.8.5 async writer emitted each encrypted
+    /// chunk without a length prefix. Only single-chunk streams were reliably
+    /// decryptable by the old reader. This explicit migration path buffers at
+    /// most one configured chunk plus RSA/GCM overhead, authenticates it, and
+    /// writes plaintext only after decryption succeeds. The reader must reach
+    /// EOF. Use decrypt_stream_async for current framed streams.
+    pub async fn decrypt_legacy_unframed_stream_async<R, W>(
+        &self,
+        private_key: &PrivateKey,
+        reader: R,
+        mut writer: W,
+    ) -> Result<u64>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let (plaintext, encrypted_len) = self
+            .decrypt_legacy_unframed_chunk(private_key, reader)
+            .await?;
+        writer.write_all(&plaintext).await?;
+        writer.flush().await?;
+        Ok(encrypted_len)
+    }
+
+    async fn decrypt_legacy_unframed_chunk<R>(
+        &self,
+        private_key: &PrivateKey,
+        reader: R,
+    ) -> Result<(Vec<u8>, u64)>
+    where
+        R: AsyncRead + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+
+        const MAX_LEGACY_CHUNK: usize = 512 * 1024;
+        let maximum_plaintext = self.cipher.config().stream_chunk_size.min(MAX_LEGACY_CHUNK);
+        let maximum_ciphertext = maximum_plaintext
+            .checked_add(private_key.key_size_bits() / 8)
+            .and_then(|size| size.checked_add(12 + 16))
+            .ok_or_else(|| FluxError::config("Legacy async chunk size is too large"))?;
+        let mut ciphertext = Vec::new();
+        reader
+            .take((maximum_ciphertext + 1) as u64)
+            .read_to_end(&mut ciphertext)
+            .await?;
+        if ciphertext.len() > maximum_ciphertext {
+            return Err(FluxError::invalid_input(
+                "Legacy unframed async ciphertext exceeds one chunk",
+            ));
+        }
+        let encrypted_len = ciphertext.len() as u64;
+        let plaintext = self.decrypt_async(private_key, &ciphertext).await?;
+        Ok((plaintext, encrypted_len))
     }
 
     /// Get the underlying sync cipher
@@ -316,6 +378,33 @@ impl AsyncFileStreamCipher {
 
         log::info!("Async file decryption completed: {} bytes", bytes_processed);
         Ok(bytes_processed)
+    }
+
+    /// Migrate a one-chunk unframed async RSA file from the previous writer.
+    ///
+    /// The complete bounded ciphertext is authenticated before this method
+    /// creates or replaces the destination. Current framed files use
+    /// decrypt_file_async instead.
+    pub async fn decrypt_legacy_unframed_file_async<P: AsRef<Path>>(
+        &self,
+        input_path: P,
+        output_path: P,
+        private_key: &PrivateKey,
+    ) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+
+        let source = tokio::fs::File::open(input_path.as_ref()).await?;
+        let (plaintext, encrypted_len) = self
+            .cipher
+            .decrypt_legacy_unframed_chunk(private_key, source)
+            .await?;
+        if let Some(parent) = output_path.as_ref().parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut destination = tokio::fs::File::create(output_path.as_ref()).await?;
+        destination.write_all(&plaintext).await?;
+        destination.flush().await?;
+        Ok(encrypted_len)
     }
 
     /// Get the underlying async cipher
@@ -552,6 +641,85 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recovered, plaintext);
+    }
+
+    #[tokio::test]
+    async fn published_unframed_async_rsa_fixture_has_explicit_migration() {
+        use fluxencrypt::keys::storage::KeyStorage;
+
+        // A one-chunk async stream from v0.8.5 was exactly a HybridCipher blob.
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../fluxencrypt/tests/fixtures/legacy_v085");
+        let ciphertext = tokio::fs::read(fixture.join("ciphertext.bin"))
+            .await
+            .unwrap();
+        let private = KeyStorage::with_encryption()
+            .load_private_key(
+                &fixture.join("private-encrypted.pem"),
+                Some("fixture-only-password"),
+            )
+            .unwrap();
+        let expected = b"FluxEncrypt v0.8.5 legacy RSA-4096 fixture";
+
+        let (mut source, reader) = tokio::io::duplex(1024);
+        source.write_all(&ciphertext).await.unwrap();
+        drop(source);
+        let (writer, mut output) = tokio::io::duplex(1024);
+        let count = AsyncHybridCipher::default()
+            .decrypt_legacy_unframed_stream_async(&private, reader, writer)
+            .await
+            .unwrap();
+        let mut recovered = Vec::new();
+        output.read_to_end(&mut recovered).await.unwrap();
+        assert_eq!(count, ciphertext.len() as u64);
+        assert_eq!(recovered, expected);
+
+        let directory = tempfile::tempdir().unwrap();
+        let output_path = directory.path().join("recovered.txt");
+        let file_count = AsyncFileStreamCipher::default()
+            .decrypt_legacy_unframed_file_async(
+                &fixture.join("ciphertext.bin"),
+                &output_path,
+                &private,
+            )
+            .await
+            .unwrap();
+        assert_eq!(file_count, ciphertext.len() as u64);
+        assert_eq!(tokio::fs::read(&output_path).await.unwrap(), expected);
+
+        let mut tampered = ciphertext.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let tampered_path = directory.path().join("tampered.bin");
+        tokio::fs::write(&tampered_path, tampered).await.unwrap();
+        tokio::fs::write(&output_path, b"existing").await.unwrap();
+        assert!(
+            AsyncFileStreamCipher::default()
+                .decrypt_legacy_unframed_file_async(&tampered_path, &output_path, &private)
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&output_path).await.unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn legacy_unframed_migration_stops_at_one_chunk() {
+        let pair = KeyPair::generate(2048).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            AsyncHybridCipher::default().decrypt_legacy_unframed_stream_async(
+                pair.private_key(),
+                tokio::io::repeat(0),
+                tokio::io::sink(),
+            ),
+        )
+        .await
+        .expect("unbounded reader must stop at the one-chunk limit");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds one chunk")
+        );
     }
 
     #[tokio::test]

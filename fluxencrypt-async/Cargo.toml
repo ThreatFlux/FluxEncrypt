@@ -29,7 +29,6 @@ log = { workspace = true }
 
 # Utilities
 pin-project-lite = "0.2.19"
-tokio-util = { version = "0.7.20", default-features = false, features = ["io-util"] }
 
 [dev-dependencies]
 tokio-test = "0.4.6"
