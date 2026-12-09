@@ -1,8 +1,8 @@
 //! Async entry points for the versioned recipient envelope.
 //!
 //! These methods reuse the synchronous v2 implementation for cryptography and
-//! framing. CPU work runs on Tokio's blocking pool. Stream I/O is bridged to
-//! the same bounded parser so transport read boundaries cannot change records.
+//! framing. Stream I/O is pumped on the runtime while a bounded dedicated
+//! worker runs the shared parser, independent of transport read boundaries.
 
 use fluxencrypt::Config;
 use fluxencrypt::error::{FluxError, Result};
@@ -10,10 +10,188 @@ use fluxencrypt::v2::{
     MAX_BLOB_BYTES, MAX_BLOB_CIPHERTEXT_BYTES, RecipientKeyPair, RecipientPrivateKey,
     RecipientPublicKey, RecipientSuite, V2Cipher,
 };
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::io::SyncIoBridge;
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+const STREAM_CHUNK: usize = 64 * 1024;
+const STREAM_WORKERS: usize = 16;
+
+fn stream_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(STREAM_WORKERS)))
+}
+
+struct ChannelReader {
+    receiver: mpsc::Receiver<io::Result<Vec<u8>>>,
+    current: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let count = Read::read(&mut self.current, buf)?;
+            if count != 0 {
+                return Ok(count);
+            }
+            match self.receiver.blocking_recv() {
+                Some(Ok(chunk)) => self.current = std::io::Cursor::new(chunk),
+                Some(Err(error)) => return Err(error),
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
+enum Output {
+    Data(Vec<u8>),
+    Flush(std::sync::mpsc::SyncSender<io::Result<()>>),
+    Shutdown(std::sync::mpsc::SyncSender<io::Result<()>>),
+}
+
+struct ChannelWriter(mpsc::Sender<Output>);
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "stream pump closed")
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = buf.len().min(STREAM_CHUNK);
+        if count == 0 {
+            return Ok(0);
+        }
+        self.0
+            .blocking_send(Output::Data(buf[..count].to_vec()))
+            .map_err(|_| closed())?;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.0
+            .blocking_send(Output::Flush(tx))
+            .map_err(|_| closed())?;
+        rx.recv().map_err(|_| closed())?
+    }
+}
+
+async fn run_stream<R, W, F>(mut reader: R, mut writer: W, operation: F) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnOnce(ChannelReader, &mut ChannelWriter) -> Result<u64> + Send + 'static,
+{
+    let permit = stream_slots()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| FluxError::other(error.into()))?;
+    let (input_tx, input_rx) = mpsc::channel(2);
+    let (output_tx, mut output_rx) = mpsc::channel(2);
+    let (result_tx, result_rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("flux-v2-stream".into())
+        .spawn(move || {
+            let _permit = permit;
+            let input = ChannelReader {
+                receiver: input_rx,
+                current: std::io::Cursor::new(Vec::new()),
+            };
+            let mut output = ChannelWriter(output_tx);
+            let result = operation(input, &mut output).and_then(|count| {
+                output.flush()?;
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                output
+                    .0
+                    .blocking_send(Output::Shutdown(tx))
+                    .map_err(|_| closed())?;
+                rx.recv().map_err(|_| closed())??;
+                Ok(count)
+            });
+            drop(output);
+            let _ = result_tx.send(result);
+        })
+        .map_err(|error| FluxError::other(error.into()))?;
+
+    let input = async move {
+        loop {
+            let mut chunk = vec![0; STREAM_CHUNK];
+            let count = tokio::select! {
+                _ = input_tx.closed() => return Ok::<(), io::Error>(()),
+                result = reader.read(&mut chunk) => match result {
+                    Ok(count) => count,
+                    Err(error) => {
+                        let _ = input_tx.send(Err(error)).await;
+                        return Ok(());
+                    }
+                },
+            };
+            if count == 0 {
+                return Ok(());
+            }
+            chunk.truncate(count);
+            if input_tx.send(Ok(chunk)).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let output = async move {
+        while let Some(message) = output_rx.recv().await {
+            match message {
+                Output::Data(chunk) => writer.write_all(&chunk).await?,
+                message @ (Output::Flush(_) | Output::Shutdown(_)) => {
+                    let (ack, shutdown) = match message {
+                        Output::Flush(ack) => (ack, false),
+                        Output::Shutdown(ack) => (ack, true),
+                        Output::Data(_) => unreachable!(),
+                    };
+                    let result = if shutdown {
+                        writer.shutdown().await
+                    } else {
+                        writer.flush().await
+                    };
+                    match result {
+                        Ok(()) => {
+                            let _ = ack.send(Ok(()));
+                        }
+                        Err(error) => {
+                            let copy = io::Error::new(error.kind(), error.to_string());
+                            let _ = ack.send(Err(copy));
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<(), io::Error>(())
+    };
+    tokio::pin!(input, output);
+    let worker = async {
+        result_rx
+            .await
+            .map_err(|error| FluxError::other(error.into()))?
+    };
+    tokio::pin!(worker);
+    let mut input_done = false;
+    let mut output_done = false;
+    let mut count = None;
+    loop {
+        if let (Some(value), true) = (count, output_done) {
+            return Ok(value);
+        }
+        tokio::select! {
+            result = &mut input, if !input_done => { result?; input_done = true; }
+            result = &mut output, if !output_done => { result?; output_done = true; }
+            result = &mut worker, if count.is_none() => { count = Some(result?); }
+        }
+    }
+}
 
 /// Async facade for v2 blob, stream, and file encryption.
 #[derive(Debug, Clone)]
@@ -80,7 +258,7 @@ impl AsyncV2Cipher {
     /// Encrypt an async stream with one v2 envelope and authenticated records.
     ///
     /// The reader and writer are owned by the operation. They must be `Send`
-    /// because the shared framing implementation runs on a blocking thread.
+    /// for compatibility with the stream API.
     pub async fn encrypt_stream_async<R, W>(
         &self,
         recipients: &[RecipientPublicKey],
@@ -93,16 +271,10 @@ impl AsyncV2Cipher {
     {
         let recipients = recipients.to_vec();
         let config = self.config.clone();
-        let reader = SyncIoBridge::new(reader);
-        let mut writer = SyncIoBridge::new(writer);
-        tokio::task::spawn_blocking(move || -> Result<u64> {
-            let count = V2Cipher::new(config).encrypt_stream(&recipients, reader, &mut writer)?;
-            writer.flush()?;
-            writer.shutdown()?;
-            Ok(count)
+        run_stream(reader, writer, move |reader, writer| {
+            V2Cipher::new(config).encrypt_stream(&recipients, reader, writer)
         })
         .await
-        .map_err(|error| FluxError::other(error.into()))?
     }
 
     /// Decrypt an async v2 stream using the shared authenticated record parser.
@@ -122,16 +294,10 @@ impl AsyncV2Cipher {
     {
         let recipient = recipient.clone();
         let config = self.config.clone();
-        let reader = SyncIoBridge::new(reader);
-        let mut writer = SyncIoBridge::new(writer);
-        tokio::task::spawn_blocking(move || -> Result<u64> {
-            let count = V2Cipher::new(config).decrypt_stream(&recipient, reader, &mut writer)?;
-            writer.flush()?;
-            writer.shutdown()?;
-            Ok(count)
+        run_stream(reader, writer, move |reader, writer| {
+            V2Cipher::new(config).decrypt_stream(&recipient, reader, writer)
         })
         .await
-        .map_err(|error| FluxError::other(error.into()))?
     }
 
     /// Encrypt a file with the v2 format on the blocking pool.
@@ -391,5 +557,264 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tokio::fs::read(&output).await.unwrap(), b"existing output");
+    }
+
+    #[test]
+    fn stream_file_input_does_not_starve_blocking_pool() {
+        let pair = RecipientKeyPair::generate(RecipientSuite::default()).unwrap();
+        let plain = vec![0x51; 4096];
+        let mut sealed = Vec::new();
+        V2Cipher::default()
+            .encrypt_stream(&[pair.public_key().clone()], &plain[..], &mut sealed)
+            .unwrap();
+        for decrypt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("input");
+            std::fs::write(&path, if decrypt { &sealed } else { &plain }).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let result = runtime.block_on(async {
+                let file = tokio::fs::File::open(path).await.unwrap();
+                let cipher = AsyncV2Cipher::default();
+                tokio::time::timeout(Duration::from_millis(500), async {
+                    if decrypt {
+                        cipher
+                            .decrypt_stream_async(pair.private_key(), file, tokio::io::sink())
+                            .await
+                    } else {
+                        cipher
+                            .encrypt_stream_async(
+                                &[pair.public_key().clone()],
+                                file,
+                                tokio::io::sink(),
+                            )
+                            .await
+                    }
+                })
+                .await
+            });
+            runtime.shutdown_timeout(Duration::from_millis(100));
+            assert!(
+                result.is_ok(),
+                "{} timed out with one blocking thread",
+                if decrypt { "decrypt" } else { "encrypt" }
+            );
+            result.unwrap().unwrap();
+        }
+    }
+
+    struct IdleReader {
+        polled: Option<tokio::sync::oneshot::Sender<()>>,
+        dropped: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for IdleReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(signal) = self.polled.take() {
+                let _ = signal.send(());
+            }
+            Poll::Pending
+        }
+    }
+
+    impl Drop for IdleReader {
+        fn drop(&mut self) {
+            if let Some(signal) = self.dropped.take() {
+                let _ = signal.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_idle_stream_releases_reader_and_blocking_capacity() {
+        let pair = RecipientKeyPair::generate(RecipientSuite::default()).unwrap();
+        for decrypt in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let result = runtime.block_on(async {
+                let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+                let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+                let reader = IdleReader { polled: Some(polled_tx), dropped: Some(dropped_tx) };
+                let cipher = AsyncV2Cipher::default();
+                let recipients = [pair.public_key().clone()];
+                let future = async {
+                    if decrypt {
+                        cipher.decrypt_stream_async(pair.private_key(), reader, tokio::io::sink()).await
+                    } else {
+                        cipher.encrypt_stream_async(&recipients, reader, tokio::io::sink()).await
+                    }
+                };
+                tokio::pin!(future);
+                tokio::select! {
+                    _ = &mut future => panic!("idle stream completed"),
+                    result = tokio::time::timeout(Duration::from_secs(2), polled_rx) => result.unwrap().unwrap(),
+                }
+                (dropped_rx,)
+            });
+            let released = runtime.block_on(async {
+                let released = tokio::time::timeout(Duration::from_millis(500), result.0).await;
+                let capacity = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::task::spawn_blocking(|| ()),
+                )
+                .await;
+                let permits = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    stream_slots()
+                        .clone()
+                        .acquire_many_owned(STREAM_WORKERS as u32),
+                )
+                .await;
+                (released, capacity, permits)
+            });
+            runtime.shutdown_timeout(Duration::from_millis(100));
+            assert!(
+                matches!(released, (Ok(Ok(())), Ok(Ok(())), Ok(Ok(_)))),
+                "{} retained idle reader after cancellation",
+                if decrypt { "decrypt" } else { "encrypt" }
+            );
+        }
+    }
+
+    struct FailingWriter {
+        stage: &'static str,
+    }
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stage == "write" {
+                Poll::Ready(Err(io::Error::other("write failed")))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stage == "flush" {
+                Poll::Ready(Err(io::Error::other("flush failed")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stage == "shutdown" {
+                Poll::Ready(Err(io::Error::other("shutdown failed")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_propagates_writer_errors() {
+        let pair = RecipientKeyPair::generate(RecipientSuite::default()).unwrap();
+        let cipher = AsyncV2Cipher::default();
+        let mut sealed = Vec::new();
+        V2Cipher::default()
+            .encrypt_stream(&[pair.public_key().clone()], &b"test"[..], &mut sealed)
+            .unwrap();
+        for stage in ["write", "flush", "shutdown"] {
+            for decrypt in [false, true] {
+                let bytes = if decrypt {
+                    sealed.clone()
+                } else {
+                    b"test".to_vec()
+                };
+                let result = tokio::time::timeout(Duration::from_secs(2), async {
+                    if decrypt {
+                        cipher
+                            .decrypt_stream_async(
+                                pair.private_key(),
+                                FragmentedReader::new(bytes, 128),
+                                FailingWriter { stage },
+                            )
+                            .await
+                    } else {
+                        cipher
+                            .encrypt_stream_async(
+                                &[pair.public_key().clone()],
+                                FragmentedReader::new(bytes, 128),
+                                FailingWriter { stage },
+                            )
+                            .await
+                    }
+                })
+                .await
+                .expect("writer error must not deadlock");
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&format!("{stage} failed"))
+                );
+            }
+        }
+    }
+
+    struct FailingReader;
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("read failed")))
+        }
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_propagates_reader_errors() {
+        let pair = RecipientKeyPair::generate(RecipientSuite::default()).unwrap();
+        let cipher = AsyncV2Cipher::default();
+        for decrypt in [false, true] {
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                if decrypt {
+                    cipher
+                        .decrypt_stream_async(pair.private_key(), FailingReader, tokio::io::sink())
+                        .await
+                } else {
+                    cipher
+                        .encrypt_stream_async(
+                            &[pair.public_key().clone()],
+                            FailingReader,
+                            tokio::io::sink(),
+                        )
+                        .await
+                }
+            })
+            .await
+            .expect("reader error must not deadlock");
+            let expected = if decrypt {
+                V2Cipher::default().decrypt_stream(pair.private_key(), FailingReader, io::sink())
+            } else {
+                V2Cipher::default().encrypt_stream(
+                    &[pair.public_key().clone()],
+                    FailingReader,
+                    io::sink(),
+                )
+            };
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                expected.unwrap_err().to_string()
+            );
+        }
     }
 }
