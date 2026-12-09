@@ -213,8 +213,8 @@ jobs:
       run: ./target/x86_64-pc-windows-gnu/debug/fluxencrypt-cli.exe --version
     - name: Verify private key ACL on Windows
       run: |
-        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli v2_private_key_acl_excludes_inherited_users_read -- --nocapture 2>&1 | tee acl-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' acl-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli v2_private_key_acl_ -- --nocapture 2>&1 | tee acl-test.log
+        grep -Eq 'test result: ok[.] 2 passed; 0 failed' acl-test.log
 
   cross-compile-macos:
     name: Cross Compile (macOS)

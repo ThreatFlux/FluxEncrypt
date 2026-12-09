@@ -219,6 +219,23 @@ fn write_private_bytes_securely(path: &Path, bytes: &[u8]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Number of distinct principals to grant access to a private-key file.
+///
+/// # Safety
+/// Both pointers must refer to valid SIDs that remain live for this call.
+#[cfg(windows)]
+unsafe fn private_acl_ace_count(
+    user_sid: windows_sys::Win32::Security::PSID,
+    system_sid: windows_sys::Win32::Security::PSID,
+) -> u32 {
+    // SAFETY: The caller guarantees both SIDs are valid for this comparison.
+    if unsafe { windows_sys::Win32::Security::EqualSid(user_sid, system_sid) } != 0 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Create the private-key file with a protected DACL at the same instant that
 /// the file is opened. Tightening a broadly readable temporary file afterward
 /// would leave a window for another user to retain an already-open read handle.
@@ -320,6 +337,11 @@ fn create_secure_private_temp(parent: &Path) -> std::io::Result<tempfile::NamedT
         return Err(std::io::Error::last_os_error());
     }
 
+    let system_sid_ptr = system_sid.as_mut_ptr().cast();
+    // SAFETY: Both SID buffers remain live through ACL creation and validation.
+    let expected_ace_count = unsafe { private_acl_ace_count(user_sid, system_sid_ptr) };
+    let user_is_system = expected_ace_count == 1;
+
     fn full_access(sid: PSID) -> EXPLICIT_ACCESS_W {
         EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
@@ -334,15 +356,12 @@ fn create_secure_private_temp(parent: &Path) -> std::io::Result<tempfile::NamedT
             },
         }
     }
-    let entries = [
-        full_access(user_sid),
-        full_access(system_sid.as_mut_ptr().cast()),
-    ];
+    let entries = [full_access(user_sid), full_access(system_sid_ptr)];
     let mut acl_ptr = null_mut();
     // SAFETY: Both SID buffers outlive this call; old ACL is deliberately null
     // so inherited parent grants are not copied into the replacement ACL.
     let status =
-        unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), null(), &mut acl_ptr) };
+        unsafe { SetEntriesInAclW(expected_ace_count, entries.as_ptr(), null(), &mut acl_ptr) };
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
@@ -481,7 +500,7 @@ fn create_secure_private_temp(parent: &Path) -> std::io::Result<tempfile::NamedT
     {
         return Err(std::io::Error::last_os_error());
     }
-    if acl_info.AceCount != 2 {
+    if acl_info.AceCount != expected_ace_count {
         return Err(invalid_acl());
     }
     let mut saw_user = false;
@@ -506,7 +525,10 @@ fn create_secure_private_temp(parent: &Path) -> std::io::Result<tempfile::NamedT
         // SAFETY: Both SIDs remain live for the duration of this check.
         if unsafe { EqualSid(sid, user_sid) } != 0 {
             saw_user = true;
-        } else if unsafe { EqualSid(sid, system_sid.as_mut_ptr().cast()) } != 0 {
+            if user_is_system {
+                saw_system = true;
+            }
+        } else if unsafe { EqualSid(sid, system_sid_ptr) } != 0 {
             saw_system = true;
         } else {
             return Err(invalid_acl());
@@ -905,6 +927,55 @@ mod tests {
         // Test with base64 flag
         let cli = TestCli::parse_from(["test", "--base64"]);
         assert!(cli.keygen.base64);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2_private_key_acl_coalesces_equal_sids() {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid,
+            WinLocalSystemSid,
+        };
+
+        fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> Vec<usize> {
+            let mut sid =
+                vec![0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+            let mut bytes = SECURITY_MAX_SID_SIZE;
+            // SAFETY: The aligned buffer has SECURITY_MAX_SID_SIZE writable bytes.
+            assert_ne!(
+                unsafe {
+                    CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut bytes)
+                },
+                0
+            );
+            sid
+        }
+
+        let system = well_known_sid(WinLocalSystemSid);
+        let equivalent_system = well_known_sid(WinLocalSystemSid);
+        let users = well_known_sid(WinBuiltinUsersSid);
+        // SAFETY: These buffers hold valid SIDs and remain live for both calls.
+        assert_eq!(
+            unsafe {
+                private_acl_ace_count(
+                    system.as_ptr().cast_mut().cast(),
+                    equivalent_system.as_ptr().cast_mut().cast(),
+                )
+            },
+            1
+        );
+        // SAFETY: These buffers hold valid SIDs and remain live for both calls.
+        assert_eq!(
+            unsafe {
+                private_acl_ace_count(
+                    users.as_ptr().cast_mut().cast(),
+                    system.as_ptr().cast_mut().cast(),
+                )
+            },
+            2
+        );
     }
 
     #[cfg(windows)]
