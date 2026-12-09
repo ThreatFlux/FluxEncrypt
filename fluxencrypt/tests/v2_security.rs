@@ -167,6 +167,35 @@ fn v2_decrypt_stream_rejects_advertised_record_buffer_budget_before_output() {
 }
 
 #[test]
+fn v2_streams_accept_a_maximum_configured_memory_limit() {
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let cipher = V2Cipher::new(Config {
+        memory_limit_mb: usize::MAX,
+        ..Config::default()
+    });
+    let plaintext = b"valid default chunk";
+    let mut ciphertext = Vec::new();
+    assert_eq!(
+        cipher
+            .encrypt_stream(
+                &[pair.public_key().clone()],
+                Cursor::new(plaintext),
+                &mut ciphertext,
+            )
+            .unwrap(),
+        plaintext.len() as u64
+    );
+    let mut output = Vec::new();
+    assert_eq!(
+        cipher
+            .decrypt_stream(pair.private_key(), Cursor::new(&ciphertext), &mut output)
+            .unwrap(),
+        plaintext.len() as u64
+    );
+    assert_eq!(output, plaintext);
+}
+
+#[test]
 fn v2_streams_roundtrip_when_record_buffers_and_tag_fit_memory_budget() {
     // Two buffers plus the 16-byte tag exactly fill the 1 MiB budget.
     let chunk_size = (1024 * 1024 - 16) / 2;

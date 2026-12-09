@@ -249,7 +249,7 @@ fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./sha
 fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./share-keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.fxe
 ```
 
-V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a protected key store or restricted filesystem permissions. V2 decryption with `--output` never overwrites an existing file, whether the input is a binary envelope or base64 text. Surrounding whitespace in base64 input counts toward the encoded-size limit. `verify` with a private key checks the authenticated terminal record. A stream reader may receive authenticated records before whole-stream completion and must discard them if the operation later returns an error. See [v2 wire format and threat model](docs/security/v2-encryption.md).
+V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a protected key store or restricted filesystem permissions. V2 decryption with `--output` never overwrites an existing file, whether the input is a binary envelope or base64 text. Surrounding whitespace in base64 input counts toward the encoded-size limit. `verify` with a private key checks the authenticated terminal record unless `--structure-only` is set; that flag checks only the header and skips content authentication even when a key is supplied. A stream reader may receive authenticated records before whole-stream completion and must discard them if the operation later returns an error. See [v2 wire format and threat model](docs/security/v2-encryption.md).
 
 ### Container Image
 

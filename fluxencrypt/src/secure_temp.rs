@@ -204,7 +204,11 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
     // Use tempfile's unpredictable name, remove its empty probe, then create
     // the real file atomically with the protected descriptor. CREATE_NEW fails
     // closed if another process wins the name between these two operations.
-    let probe = tempfile::NamedTempFile::new_in(parent)?;
+    // Windows canonicalize returns a verbatim absolute directory path. Use it
+    // for the probe and protected create so relative and long paths refer to
+    // the same directory without resolving the candidate name after creation.
+    let parent = std::fs::canonicalize(parent)?;
+    let probe = tempfile::NamedTempFile::new_in(&parent)?;
     let candidate = probe.path().to_path_buf();
     probe.close()?;
     let wide: Vec<u16> = candidate.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -385,6 +389,32 @@ pub(crate) mod tests {
             },
             2
         );
+    }
+
+    #[test]
+    fn protected_temp_handles_long_absolute_and_relative_paths() {
+        use std::io::Write as _;
+        use std::os::windows::ffi::OsStrExt;
+
+        let cwd = std::env::current_dir().unwrap();
+        let root = tempfile::tempdir_in(&cwd).unwrap();
+        let mut absolute_parent = root.path().to_path_buf();
+        for _ in 0..4 {
+            absolute_parent.push("long-path-segment".repeat(5));
+        }
+        std::fs::create_dir_all(&absolute_parent).unwrap();
+        assert!(absolute_parent.as_os_str().encode_wide().count() > 260);
+        let relative_parent = absolute_parent.strip_prefix(&cwd).unwrap();
+
+        for parent in [absolute_parent.as_path(), relative_parent] {
+            let mut temp = secure_tempfile_in(parent).unwrap();
+            assert_file_acl(temp.as_file(), true);
+            temp.write_all(b"private").unwrap();
+            let path = temp.path().to_path_buf();
+            assert!(path.exists());
+            drop(temp);
+            assert!(!path.exists());
+        }
     }
 
     pub(crate) fn assert_file_acl(file: &std::fs::File, private: bool) {

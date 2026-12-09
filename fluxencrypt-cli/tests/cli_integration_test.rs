@@ -444,6 +444,51 @@ fn test_v2_stream_batch_verify_and_info() {
 }
 
 #[test]
+fn test_v2_verify_structure_only_with_key_skips_content_authentication() {
+    let dir = tempdir().unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .success();
+    let source = dir.path().join("source.txt");
+    let encrypted = dir.path().join("encrypted.fxe");
+    fs::write(&source, b"verify content").unwrap();
+    get_cli_command()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input"])
+        .arg(&source)
+        .args(["--output"])
+        .arg(&encrypted)
+        .assert()
+        .success();
+    let mut truncated = fs::read(&encrypted).unwrap();
+    truncated.pop().unwrap();
+    fs::write(&encrypted, truncated).unwrap();
+
+    get_cli_command()
+        .args(["verify", "--file"])
+        .arg(&encrypted)
+        .args(["--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .arg("--structure-only")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "content authentication was not checked",
+        ));
+    get_cli_command()
+        .args(["verify", "--file"])
+        .arg(&encrypted)
+        .args(["--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .assert()
+        .failure();
+}
+
+#[test]
 fn test_keygen_base64_encoding() {
     let temp_dir = tempdir().unwrap();
     let output_dir = temp_dir.path();

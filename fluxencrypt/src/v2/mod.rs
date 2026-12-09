@@ -119,6 +119,11 @@ pub struct V2Cipher {
     config: Config,
 }
 
+enum StagingKind {
+    Ciphertext,
+    Plaintext,
+}
+
 impl Default for V2Cipher {
     fn default() -> Self {
         Self::new(Config::default())
@@ -169,16 +174,11 @@ impl V2Cipher {
 
     fn ensure_record_buffer_budget(&self, chunk_size: usize) -> Result<()> {
         const MIB: usize = 1024 * 1024;
-        let budget = self
-            .config
-            .memory_limit_mb
-            .checked_mul(MIB)
-            .ok_or_else(|| FluxError::config("V2 record-buffer budget overflows"))?;
         let required = chunk_size
             .checked_mul(2)
             .and_then(|size| size.checked_add(RECORD_TAG_BYTES))
             .ok_or_else(|| FluxError::config("V2 record-buffer reservation overflows"))?;
-        if required > budget {
+        if required.div_ceil(MIB) > self.config.memory_limit_mb {
             return Err(FluxError::config(
                 "V2 record buffers exceed configured memory limit",
             ));
@@ -355,7 +355,7 @@ impl V2Cipher {
         output: P,
     ) -> Result<u64> {
         let source = File::open(input)?;
-        self.stage_file(output.as_ref(), |temp| {
+        self.stage_file(output.as_ref(), StagingKind::Ciphertext, |temp| {
             self.encrypt_stream(recipients, source, temp)
         })
     }
@@ -369,7 +369,7 @@ impl V2Cipher {
         output: P,
     ) -> Result<u64> {
         let source = File::open(input)?;
-        self.stage_file(output.as_ref(), |temp| {
+        self.stage_file(output.as_ref(), StagingKind::Plaintext, |temp| {
             self.decrypt_stream(private, source, temp)
         })
     }
@@ -377,13 +377,17 @@ impl V2Cipher {
     fn stage_file(
         &self,
         destination: &Path,
+        kind: StagingKind,
         run: impl FnOnce(&mut File) -> Result<u64>,
     ) -> Result<u64> {
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut temp = crate::secure_tempfile_in(parent)?;
+        let mut temp = match kind {
+            StagingKind::Ciphertext => tempfile::NamedTempFile::new_in(parent)?,
+            StagingKind::Plaintext => crate::secure_tempfile_in(parent)?,
+        };
         let count = run(temp.as_file_mut())?;
         temp.as_file_mut().sync_all()?;
         temp.persist_noclobber(destination)
@@ -1020,7 +1024,7 @@ mod tests {
             std::fs::write(&destination, b"existing").unwrap();
             let cipher = V2Cipher::default();
             let mut ran = false;
-            let result = cipher.stage_file(&destination, |file| {
+            let result = cipher.stage_file(&destination, StagingKind::Ciphertext, |file| {
                 ran = true;
                 assert_eq!(file.metadata()?.len(), 0);
                 file.write_all(b"replacement")?;
@@ -1034,7 +1038,7 @@ mod tests {
             std::fs::remove_file(&destination).unwrap();
             assert_eq!(
                 cipher
-                    .stage_file(&destination, |file| {
+                    .stage_file(&destination, StagingKind::Plaintext, |file| {
                         file.write_all(b"verified")?;
                         Ok(8)
                     })
@@ -1099,7 +1103,7 @@ mod tests {
                 .encrypt_blob(&[pair.public_key().clone()], b"payload")
                 .unwrap();
             let mut inspected = false;
-            let result = cipher.stage_file(&destination, |file| {
+            let result = cipher.stage_file(&destination, StagingKind::Plaintext, |file| {
                 assert_eq!(file.metadata()?.len(), 0);
                 // This inspection runs before decrypt_stream can write a byte.
                 assert_file_acl(file, true);
@@ -1124,7 +1128,7 @@ mod tests {
 
             assert_eq!(
                 cipher
-                    .stage_file(&destination, |file| {
+                    .stage_file(&destination, StagingKind::Plaintext, |file| {
                         assert_eq!(file.metadata()?.len(), 0);
                         assert_file_acl(file, true);
                         cipher.decrypt_stream(pair.private_key(), &encoded[..], file)
@@ -1134,7 +1138,21 @@ mod tests {
             );
             assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
             assert_file_acl(&File::open(&destination).unwrap(), true);
-            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            let ciphertext_input = directory.path().join("source");
+            let ciphertext_destination = directory.path().join("ciphertext");
+            std::fs::write(&ciphertext_input, b"public ciphertext").unwrap();
+            assert_eq!(
+                cipher
+                    .encrypt_file(
+                        &[pair.public_key().clone()],
+                        &ciphertext_input,
+                        &ciphertext_destination,
+                    )
+                    .unwrap(),
+                17
+            );
+            assert_file_acl(&File::open(&ciphertext_destination).unwrap(), false);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
         }
     }
 
