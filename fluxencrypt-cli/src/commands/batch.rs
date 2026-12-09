@@ -356,6 +356,9 @@ fn v2_relative_parent(input: &Path, root: &Path, flatten: bool) -> anyhow::Resul
     if flatten {
         return Ok(PathBuf::new());
     }
+    // glob may omit the leading "./" from matches even when the pattern has it.
+    let input = input.strip_prefix(".").unwrap_or(input);
+    let root = root.strip_prefix(".").unwrap_or(root);
     let relative = if root.as_os_str().is_empty() {
         input
     } else {

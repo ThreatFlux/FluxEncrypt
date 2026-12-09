@@ -433,3 +433,99 @@ fn test_v2_feedback_legacy_ciphertext_fifo_is_read_once() {
     );
     assert!(result.stdout.ends_with(b"one writer"));
 }
+
+#[test]
+fn test_v2_feedback_leading_dot_glob_encrypt_preserves_structure() {
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    for team in ["team-a", "team-b"] {
+        let path = dir.path().join("inputs").join(team).join("report.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, team).unwrap();
+    }
+    let output = dir.path().join("encrypted");
+    cli()
+        .current_dir(dir.path())
+        .args(["batch-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input-dir", "./inputs/**/*.txt", "--output-dir"])
+        .arg(&output)
+        .assert()
+        .success();
+    assert!(output.join("team-a/report.txt.enc").exists());
+    assert!(output.join("team-b/report.txt.enc").exists());
+}
+
+#[test]
+fn test_v2_feedback_leading_dot_glob_decrypt_preserves_structure() {
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    for team in ["team-a", "team-b"] {
+        let path = dir.path().join("inputs").join(team).join("report.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, team).unwrap();
+    }
+    let encrypted = dir.path().join("encrypted");
+    cli()
+        .current_dir(dir.path())
+        .args(["batch-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input-dir", "inputs/**/*.txt", "--output-dir"])
+        .arg(&encrypted)
+        .assert()
+        .success();
+    let decrypted = dir.path().join("decrypted");
+    cli()
+        .current_dir(dir.path())
+        .args(["batch-decrypt", "--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .args(["--input-dir", "./encrypted/**/*.enc", "--output-dir"])
+        .arg(&decrypted)
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(decrypted.join("team-a/report.txt")).unwrap(),
+        "team-a"
+    );
+    assert_eq!(
+        fs::read_to_string(decrypted.join("team-b/report.txt")).unwrap(),
+        "team-b"
+    );
+}
+
+#[test]
+fn test_v2_feedback_stream_verbose_omits_inaccurate_chunk_estimate() {
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    let source = dir.path().join("source.bin");
+    fs::write(&source, vec![b'z'; 1024 * 1024]).unwrap();
+    let encrypted = dir.path().join("encrypted.bin");
+    cli()
+        .args(["stream-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input"])
+        .arg(&source)
+        .args(["--output"])
+        .arg(&encrypted)
+        .args(["--chunk-size", "32768", "--verbose"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Bytes processed:"))
+        .stdout(predicate::str::contains("Duration:"))
+        .stdout(predicate::str::contains("Chunks processed:").not());
+    let decrypted = dir.path().join("decrypted.bin");
+    cli()
+        .args(["stream-decrypt", "--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .args(["--input"])
+        .arg(&encrypted)
+        .args(["--output"])
+        .arg(&decrypted)
+        .arg("--verbose")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Bytes processed:"))
+        .stdout(predicate::str::contains("Duration:"))
+        .stdout(predicate::str::contains("Chunks processed:").not());
+    assert_eq!(fs::read(decrypted).unwrap(), fs::read(source).unwrap());
+}

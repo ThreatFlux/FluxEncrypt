@@ -82,6 +82,7 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
                     bytes,
                     start_time.elapsed(),
                     true,
+                    None,
                 );
             }
             println!(
@@ -149,6 +150,7 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
                     bytes,
                     start_time.elapsed(),
                     true,
+                    None,
                 );
             }
             println!(
@@ -226,6 +228,7 @@ fn display_operation_results(
     bytes_processed: u64,
     elapsed: std::time::Duration,
     verbose: bool,
+    estimated_chunk_size: Option<u64>,
 ) {
     println!("\n{} {} Results:", "📊".blue().bold(), operation);
     println!(
@@ -261,8 +264,10 @@ fn display_operation_results(
             mb_per_sec.to_string().cyan()
         );
 
-        if bytes_processed >= 1_048_576 {
-            let chunks_processed = bytes_processed.div_ceil(1_048_576); // Round up
+        if let Some(chunk_size) = estimated_chunk_size
+            && bytes_processed >= chunk_size
+        {
+            let chunks_processed = bytes_processed.div_ceil(chunk_size);
             println!(
                 "  {} Chunks processed: ~{}",
                 "🔢".purple(),
@@ -434,7 +439,13 @@ fn finalize_stream_operation(
     pb.finish_with_message(format!("{} completed!", operation_name));
 
     let elapsed = start_time.elapsed();
-    display_operation_results(operation_name, bytes_processed, elapsed, verbose);
+    display_operation_results(
+        operation_name,
+        bytes_processed,
+        elapsed,
+        verbose,
+        Some(1_048_576),
+    );
 
     println!(
         "{} Successfully {} {} to {}",
