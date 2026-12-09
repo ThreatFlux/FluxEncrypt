@@ -181,7 +181,7 @@ impl V2Cipher {
         let mut count = 0u64;
         let mut total = 0u64;
         loop {
-            let n = input.read(&mut buffer[..])?;
+            let n = read_retry(&mut input, &mut buffer[..])?;
             if n == 0 {
                 break;
             }
@@ -216,6 +216,7 @@ impl V2Cipher {
             count,
             &terminal,
         )?;
+        output.flush()?;
         Ok(total)
     }
 
@@ -243,9 +244,11 @@ impl V2Cipher {
         let mut total = 0u64;
         loop {
             let mut frame = [0u8; 13];
-            input
-                .read_exact(&mut frame)
-                .map_err(|_| FluxError::invalid_input("V2 terminal record missing or truncated"))?;
+            read_exact_or_truncated(
+                &mut input,
+                &mut frame,
+                "V2 terminal record missing or truncated",
+            )?;
             let record_type = frame[0];
             let index = u64::from_be_bytes(frame[1..9].try_into().unwrap());
             let plain_len = u32::from_be_bytes(frame[9..13].try_into().unwrap()) as usize;
@@ -263,9 +266,7 @@ impl V2Cipher {
                 return Err(FluxError::invalid_input("Invalid V2 record type or length"));
             }
             let mut ciphertext = Zeroizing::new(vec![0u8; plain_len + RECORD_TAG_BYTES]);
-            input
-                .read_exact(&mut ciphertext)
-                .map_err(|_| FluxError::invalid_input("Truncated V2 record"))?;
+            read_exact_or_truncated(&mut input, &mut ciphertext, "Truncated V2 record")?;
             let plaintext = open_record(
                 &key,
                 &header.metadata.file_id,
@@ -284,11 +285,12 @@ impl V2Cipher {
                     ));
                 }
                 let mut extra = [0u8; 1];
-                if input.read(&mut extra)? != 0 {
+                if read_retry(&mut input, &mut extra)? != 0 {
                     return Err(FluxError::invalid_input(
                         "Trailing bytes after V2 terminal record",
                     ));
                 }
+                output.flush()?;
                 return Ok(total);
             }
             if total
@@ -482,11 +484,32 @@ fn append_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_retry<R: Read>(input: &mut R, bytes: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match input.read(bytes) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn read_exact_or_truncated<R: Read>(
+    input: &mut R,
+    bytes: &mut [u8],
+    diagnostic: &str,
+) -> Result<()> {
+    input.read_exact(bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            FluxError::invalid_input(diagnostic)
+        } else {
+            error.into()
+        }
+    })
+}
+
 fn read_header<R: Read>(input: &mut R) -> Result<Vec<u8>> {
     let mut prefix = [0u8; 8];
-    input
-        .read_exact(&mut prefix)
-        .map_err(|_| FluxError::invalid_input("Truncated V2 header prefix"))?;
+    read_exact_or_truncated(input, &mut prefix, "Truncated V2 header prefix")?;
     if &prefix[..4] != ENVELOPE_MAGIC {
         return Err(FluxError::invalid_input("Not a V2 envelope"));
     }
@@ -496,9 +519,7 @@ fn read_header<R: Read>(input: &mut R) -> Result<Vec<u8>> {
     }
     let mut bytes = vec![0u8; 8 + len];
     bytes[..8].copy_from_slice(&prefix);
-    input
-        .read_exact(&mut bytes[8..])
-        .map_err(|_| FluxError::invalid_input("Truncated V2 header"))?;
+    read_exact_or_truncated(input, &mut bytes[8..], "Truncated V2 header")?;
     Ok(bytes)
 }
 
@@ -839,6 +860,215 @@ fn open_record<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod io_regressions {
+        use std::io::BufWriter;
+
+        use super::*;
+
+        struct RejectingWriter;
+
+        impl Write for RejectingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "rejected output"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FaultReader<'a> {
+            bytes: &'a [u8],
+            position: usize,
+            fail_at: usize,
+            kind: io::ErrorKind,
+            failed: bool,
+        }
+
+        impl<'a> FaultReader<'a> {
+            fn new(bytes: &'a [u8], fail_at: usize, kind: io::ErrorKind) -> Self {
+                Self {
+                    bytes,
+                    position: 0,
+                    fail_at,
+                    kind,
+                    failed: false,
+                }
+            }
+        }
+
+        impl Read for FaultReader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.failed && self.position == self.fail_at {
+                    self.failed = true;
+                    return Err(io::Error::new(self.kind, "injected read failure"));
+                }
+                let end = if self.failed {
+                    self.bytes.len()
+                } else {
+                    self.fail_at
+                };
+                let n = buffer.len().min(end - self.position);
+                buffer[..n].copy_from_slice(&self.bytes[self.position..self.position + n]);
+                self.position += n;
+                Ok(n)
+            }
+        }
+
+        fn fixture() -> (V2Cipher, RecipientKeyPair, Vec<u8>) {
+            let cipher = V2Cipher::default();
+            let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+            let encoded = cipher
+                .encrypt_blob(&[pair.public_key().clone()], b"payload")
+                .unwrap();
+            (cipher, pair, encoded)
+        }
+
+        fn read_exact_sites(encoded: &[u8]) -> [(usize, &'static str); 6] {
+            let header = V2Header::inspect(encoded).unwrap().header_len;
+            let terminal = header + 13 + b"payload".len() + RECORD_TAG_BYTES;
+            [
+                (0, "Truncated V2 header prefix"),
+                (8, "Truncated V2 header"),
+                (header, "V2 terminal record missing or truncated"),
+                (header + 13, "Truncated V2 record"),
+                (terminal, "V2 terminal record missing or truncated"),
+                (terminal + 13, "Truncated V2 record"),
+            ]
+        }
+
+        #[test]
+        fn encrypt_stream_reports_buffered_sink_failure() {
+            let (_, pair, _) = fixture();
+            let mut output = BufWriter::with_capacity(4096, RejectingWriter);
+            let error = V2Cipher::default()
+                .encrypt_stream(&[pair.public_key().clone()], &b"payload"[..], &mut output)
+                .unwrap_err();
+            assert!(
+                matches!(error, FluxError::IoError { source } if source.kind() == io::ErrorKind::BrokenPipe)
+            );
+        }
+
+        #[test]
+        fn decrypt_stream_reports_buffered_sink_failure() {
+            let (cipher, pair, encoded) = fixture();
+            let mut output = BufWriter::with_capacity(4096, RejectingWriter);
+            let error = cipher
+                .decrypt_stream(pair.private_key(), &encoded[..], &mut output)
+                .unwrap_err();
+            assert!(
+                matches!(error, FluxError::IoError { source } if source.kind() == io::ErrorKind::BrokenPipe)
+            );
+        }
+
+        #[test]
+        fn encrypt_stream_retries_interrupted_reads() {
+            let (cipher, pair, _) = fixture();
+            for offset in [0, 3, b"payload".len()] {
+                let mut input = FaultReader::new(b"payload", offset, io::ErrorKind::Interrupted);
+                let mut output = Vec::new();
+                assert_eq!(
+                    cipher
+                        .encrypt_stream(&[pair.public_key().clone()], &mut input, &mut output)
+                        .unwrap(),
+                    7
+                );
+                assert!(input.failed);
+                assert_eq!(
+                    cipher.decrypt_blob(pair.private_key(), &output).unwrap(),
+                    b"payload"
+                );
+            }
+        }
+
+        #[test]
+        fn decrypt_stream_retries_interrupted_reads_including_terminal_eof() {
+            let (cipher, pair, encoded) = fixture();
+            for offset in read_exact_sites(&encoded)
+                .map(|(offset, _)| offset)
+                .into_iter()
+                .chain([encoded.len()])
+            {
+                let mut input = FaultReader::new(&encoded, offset, io::ErrorKind::Interrupted);
+                let mut output = Vec::new();
+                assert_eq!(
+                    cipher
+                        .decrypt_stream(pair.private_key(), &mut input, &mut output)
+                        .unwrap(),
+                    7
+                );
+                assert!(input.failed);
+                assert_eq!(output, b"payload");
+            }
+        }
+
+        #[test]
+        fn decrypt_stream_preserves_non_eof_read_errors() {
+            let (cipher, pair, encoded) = fixture();
+            let mut failures = Vec::new();
+            for (start, diagnostic) in read_exact_sites(&encoded)
+                .into_iter()
+                .chain([(encoded.len(), "terminal EOF")])
+            {
+                for offset in start..=start + usize::from(start < encoded.len()) {
+                    let mut input =
+                        FaultReader::new(&encoded, offset, io::ErrorKind::PermissionDenied);
+                    let error = cipher
+                        .decrypt_stream(pair.private_key(), &mut input, Vec::new())
+                        .unwrap_err();
+                    if !matches!(&error, FluxError::IoError { source } if source.kind() == io::ErrorKind::PermissionDenied && source.to_string() == "injected read failure")
+                    {
+                        failures.push(format!("{diagnostic} at {offset}: {error:?}"));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        #[test]
+        fn decrypt_stream_keeps_truncation_diagnostics() {
+            let (cipher, pair, encoded) = fixture();
+            for (start, diagnostic) in read_exact_sites(&encoded) {
+                for offset in [start, start + 1] {
+                    let error = cipher
+                        .decrypt_stream(pair.private_key(), &encoded[..offset], Vec::new())
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, FluxError::InvalidInput { message } if message == diagnostic)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn streams_validate_input_before_flushing() {
+            let (cipher, pair, encoded) = fixture();
+            let input = FaultReader::new(b"payload", 3, io::ErrorKind::PermissionDenied);
+            let mut output = BufWriter::with_capacity(4096, RejectingWriter);
+            let error = cipher
+                .encrypt_stream(&[pair.public_key().clone()], input, &mut output)
+                .unwrap_err();
+            assert!(
+                matches!(error, FluxError::IoError { source } if source.kind() == io::ErrorKind::PermissionDenied)
+            );
+            let mut bad_tag = encoded.clone();
+            *bad_tag.last_mut().unwrap() ^= 1;
+            let mut trailing = encoded.clone();
+            trailing.push(0);
+            for input in [&encoded[..encoded.len() - 1], &bad_tag[..], &trailing[..]] {
+                let mut output = BufWriter::with_capacity(4096, RejectingWriter);
+                let error = cipher
+                    .decrypt_stream(pair.private_key(), input, &mut output)
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    FluxError::InvalidInput { .. } | FluxError::CryptoError { .. }
+                ));
+                assert_eq!(output.buffer(), b"payload");
+            }
+        }
+    }
 
     #[test]
     fn all_registered_suites_encrypt_and_authenticate_a_complete_blob() {
