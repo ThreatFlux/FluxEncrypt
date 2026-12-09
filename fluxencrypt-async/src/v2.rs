@@ -81,14 +81,27 @@ impl Write for ChannelWriter {
     }
 }
 
-async fn run_stream<R, W, F>(mut reader: R, mut writer: W, operation: F) -> Result<u64>
+async fn run_stream<R, W, F>(reader: R, writer: W, operation: F) -> Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     F: FnOnce(ChannelReader, &mut ChannelWriter) -> Result<u64> + Send + 'static,
 {
-    let permit = stream_slots()
-        .clone()
+    run_stream_with_slots(reader, writer, operation, stream_slots().clone()).await
+}
+
+async fn run_stream_with_slots<R, W, F>(
+    mut reader: R,
+    mut writer: W,
+    operation: F,
+    slots: Arc<Semaphore>,
+) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnOnce(ChannelReader, &mut ChannelWriter) -> Result<u64> + Send + 'static,
+{
+    let permit = slots
         .acquire_owned()
         .await
         .map_err(|error| FluxError::other(error.into()))?;
@@ -644,14 +657,36 @@ mod tests {
             let result = runtime.block_on(async {
                 let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
                 let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-                let reader = IdleReader { polled: Some(polled_tx), dropped: Some(dropped_tx) };
-                let cipher = AsyncV2Cipher::default();
-                let recipients = [pair.public_key().clone()];
+                let reader = IdleReader {
+                    polled: Some(polled_tx),
+                    dropped: Some(dropped_tx),
+                };
+                let slots = Arc::new(Semaphore::new(1));
+                let probe_slots = slots.clone();
                 let future = async {
+                    let config = Config::default();
                     if decrypt {
-                        cipher.decrypt_stream_async(pair.private_key(), reader, tokio::io::sink()).await
+                        let private = pair.private_key().clone();
+                        run_stream_with_slots(
+                            reader,
+                            tokio::io::sink(),
+                            move |reader, writer| {
+                                V2Cipher::new(config).decrypt_stream(&private, reader, writer)
+                            },
+                            slots,
+                        )
+                        .await
                     } else {
-                        cipher.encrypt_stream_async(&recipients, reader, tokio::io::sink()).await
+                        let recipients = [pair.public_key().clone()];
+                        run_stream_with_slots(
+                            reader,
+                            tokio::io::sink(),
+                            move |reader, writer| {
+                                V2Cipher::new(config).encrypt_stream(&recipients, reader, writer)
+                            },
+                            slots,
+                        )
+                        .await
                     }
                 };
                 tokio::pin!(future);
@@ -659,7 +694,7 @@ mod tests {
                     _ = &mut future => panic!("idle stream completed"),
                     result = tokio::time::timeout(Duration::from_secs(2), polled_rx) => result.unwrap().unwrap(),
                 }
-                (dropped_rx,)
+                (dropped_rx, probe_slots)
             });
             let released = runtime.block_on(async {
                 let released = tokio::time::timeout(Duration::from_secs(5), result.0).await;
@@ -668,14 +703,9 @@ mod tests {
                     tokio::task::spawn_blocking(|| ()),
                 )
                 .await;
-                let permits = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    stream_slots()
-                        .clone()
-                        .acquire_many_owned(STREAM_WORKERS as u32),
-                )
-                .await;
-                (released, capacity, permits)
+                let permit =
+                    tokio::time::timeout(Duration::from_secs(5), result.1.acquire_owned()).await;
+                (released, capacity, permit)
             });
             runtime.shutdown_timeout(Duration::from_millis(100));
             assert!(
