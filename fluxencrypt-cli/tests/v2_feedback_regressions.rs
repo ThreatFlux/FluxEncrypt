@@ -296,11 +296,22 @@ fn test_v2_feedback_single_writer_fifo_decrypt_to_stdout() {
 
 #[cfg(unix)]
 fn run_one_writer_fifo(
-    mut command: std::process::Command,
+    command: std::process::Command,
     fifo: &Path,
     payload: Vec<u8>,
 ) -> std::process::Output {
-    use std::io::Write;
+    run_one_writer_fifo_with_timeout(command, fifo, payload, std::time::Duration::from_secs(5))
+}
+
+#[cfg(unix)]
+fn run_one_writer_fifo_with_timeout(
+    mut command: std::process::Command,
+    fifo: &Path,
+    payload: Vec<u8>,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    use std::io::{self, Write};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process::{Command as StdCommand, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -312,17 +323,56 @@ fn run_one_writer_fifo(
             .unwrap()
             .success()
     );
-    let fifo_path = fifo.to_path_buf();
-    let writer = thread::spawn(move || {
-        let mut pipe = fs::OpenOptions::new().write(true).open(fifo_path).unwrap();
-        pipe.write_all(&payload).unwrap();
-    });
+    let deadline = Instant::now() + timeout;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let fifo_path = fifo.to_path_buf();
+    // A nonblocking writer can stop at the deadline even if the child exits
+    // before ever opening its FIFO reader.
+    let writer = thread::spawn(move || -> io::Result<()> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "FIFO reader did not open",
+                ));
+            }
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo_path)
+            {
+                Ok(mut pipe) => {
+                    let mut remaining = payload.as_slice();
+                    while !remaining.is_empty() {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "FIFO write timed out",
+                            ));
+                        }
+                        match pipe.write(remaining) {
+                            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                            Ok(count) => remaining = &remaining[count..],
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -330,13 +380,16 @@ fn run_one_writer_fifo(
         if Instant::now() >= deadline {
             child.kill().unwrap();
             let _ = child.wait();
-            writer.join().unwrap();
+            let _ = writer.join().unwrap();
             panic!("single-writer FIFO command timed out");
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
     let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
+    let writer_result = writer.join().unwrap();
+    if output.status.success() {
+        writer_result.unwrap();
+    }
     output
 }
 
@@ -720,4 +773,72 @@ fn test_v2_feedback_binary_plaintext_output_has_private_acl() {
         .success();
     assert_eq!(fs::read_to_string(&output).unwrap(), "private plaintext");
     assert_file_users_acl(&output, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_legacy_stream_ciphertext_fifo_is_read_once() {
+    use std::process::Command as StdCommand;
+
+    let dir = tempdir().unwrap();
+    cli()
+        .args(["keygen", "--key-size", "2048", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "legacy"])
+        .assert()
+        .success();
+    let source = dir.path().join("source.txt");
+    fs::write(&source, "single writer stream").unwrap();
+    let encrypted = dir.path().join("ciphertext.enc");
+    cli()
+        .args(["stream-encrypt", "--key"])
+        .arg(dir.path().join("legacy.pub"))
+        .args(["--input"])
+        .arg(&source)
+        .args(["--output"])
+        .arg(&encrypted)
+        .assert()
+        .success();
+
+    let fifo = dir.path().join("ciphertext.fifo");
+    let output = dir.path().join("plaintext.txt");
+    let mut decrypt = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
+    decrypt
+        .args(["stream-decrypt", "--key"])
+        .arg(dir.path().join("legacy.pem"))
+        .args(["--input"])
+        .arg(&fifo)
+        .args(["--output"])
+        .arg(&output);
+    let result = run_one_writer_fifo(decrypt, &fifo, fs::read(encrypted).unwrap());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(output).unwrap(), "single writer stream");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_fifo_writer_cleanup_when_child_exits_before_open() {
+    use std::process::Command as StdCommand;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let fifo = dir.path().join("unopened.fifo");
+    // The process exits without ever opening the FIFO reader.
+    let child = StdCommand::new("false");
+    let start = Instant::now();
+    let output = run_one_writer_fifo_with_timeout(
+        child,
+        &fifo,
+        b"unused ciphertext".to_vec(),
+        Duration::from_millis(250),
+    );
+    assert!(!output.status.success());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "FIFO writer cleanup exceeded its deadline"
+    );
 }

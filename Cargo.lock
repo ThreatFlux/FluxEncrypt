@@ -854,6 +854,7 @@ dependencies = [
  "fluxencrypt",
  "glob",
  "indicatif",
+ "libc",
  "log",
  "predicates",
  "rayon",

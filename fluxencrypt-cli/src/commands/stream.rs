@@ -6,6 +6,7 @@ use colored::*;
 use fluxencrypt::{V2Cipher, config::Config, keys::parsing::KeyParser, stream::FileStreamCipher};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Instant;
 
@@ -166,7 +167,11 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
     let start_time = Instant::now();
 
     validate_stream_input(&cmd.input)?;
-    crate::commands::v2::reject_v2_file(Path::new(&cmd.input))?;
+    let mut input_file = fs::File::open(&cmd.input)?;
+    let mut magic = [0u8; 4];
+    input_file.read_exact(&mut magic)?;
+    crate::commands::v2::reject_v2_bytes(&magic)?;
+    let reader = Cursor::new(magic).chain(input_file);
     let private_key = load_stream_private_key(&key_data)?;
     let file_size = get_stream_file_size(&cmd.input)?;
 
@@ -178,7 +183,7 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
 
     let bytes_processed = perform_stream_decryption(
         &cipher,
-        &cmd.input,
+        reader,
         &cmd.output,
         &private_key,
         progress_callback,
@@ -411,18 +416,19 @@ fn perform_stream_encryption(
 /// Perform stream decryption operation
 fn perform_stream_decryption(
     cipher: &FileStreamCipher,
-    input_path: &str,
+    reader: impl Read,
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     progress_callback: Box<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<u64, anyhow::Error> {
+    let output = Path::new(output_path);
+    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let output_file = fs::File::create(output)?;
     cipher
-        .decrypt_file(
-            input_path,
-            output_path,
-            private_key,
-            Some(progress_callback),
-        )
+        .stream_cipher()
+        .decrypt_stream(private_key, reader, output_file, Some(progress_callback))
         .map_err(|e| anyhow::anyhow!("Stream decryption failed: {}", e))
 }
 
