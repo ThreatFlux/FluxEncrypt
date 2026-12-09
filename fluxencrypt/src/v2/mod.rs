@@ -948,6 +948,68 @@ mod tests {
         }
     }
 
+    mod terminal_regressions {
+        use super::*;
+
+        #[test]
+        fn authenticated_terminal_rejects_inconsistent_count_or_total() {
+            let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+
+            for (index, (reported_count, reported_total)) in
+                [(0u64, 7u64), (1u64, 8u64)].into_iter().enumerate()
+            {
+                let file_id = [7u8 + index as u8; 16];
+                let dek = [9u8 + index as u8; 32];
+                let (mut ciphertext, header_hash) =
+                    build_header(&[pair.public_key().clone()], file_id, 64, &dek).unwrap();
+                let key = body_key(&dek).unwrap();
+                write_record(
+                    &key,
+                    &mut ciphertext,
+                    &file_id,
+                    &header_hash,
+                    DATA_RECORD,
+                    0,
+                    b"payload",
+                )
+                .unwrap();
+                let mut terminal = [0u8; 16];
+                terminal[..8].copy_from_slice(&reported_count.to_be_bytes());
+                terminal[8..].copy_from_slice(&reported_total.to_be_bytes());
+                write_record(
+                    &key,
+                    &mut ciphertext,
+                    &file_id,
+                    &header_hash,
+                    TERMINAL_RECORD,
+                    1,
+                    &terminal,
+                )
+                .unwrap();
+
+                let error = V2Cipher::default()
+                    .decrypt_stream(pair.private_key(), &ciphertext[..], Vec::new())
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    FluxError::InvalidInput { message }
+                        if message == "V2 terminal count or length mismatch"
+                ));
+
+                let source = dir.path().join(format!("source-{index}.fxe"));
+                let destination = dir.path().join(format!("output-{index}"));
+                std::fs::write(&source, &ciphertext).unwrap();
+                assert!(
+                    V2Cipher::default()
+                        .decrypt_file(pair.private_key(), &source, &destination)
+                        .is_err()
+                );
+                assert!(!destination.exists());
+            }
+        }
+    }
+
     mod staging_regressions {
         use super::*;
 

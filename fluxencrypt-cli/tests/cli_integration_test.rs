@@ -37,6 +37,22 @@ fn test_keygen_default_v2_hybrid() {
 }
 
 #[test]
+fn test_v2_keygen_rejects_password_without_writing_key_files() {
+    let dir = tempdir().unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "blocked", "--password", "fixture-password"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Password-protected v2 private key export is not available",
+        ));
+    assert!(!dir.path().join("blocked.pub").exists());
+    assert!(!dir.path().join("blocked.fek").exists());
+}
+
+#[test]
 fn test_v2_feedback_interactive_suite_not_ignored() {
     let dir = tempdir().unwrap();
     get_cli_command()
@@ -190,6 +206,38 @@ fn test_v2_multi_recipient_file_roundtrip_and_wrong_key() {
             "V2 envelope requires a matching v2 private recipient key",
         ));
     assert!(!dir.path().join("wrong-format.txt").exists());
+}
+
+#[test]
+fn test_v2_batch_rejects_unsafe_output_patterns_before_writing() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("source.txt");
+    fs::write(&input, b"source").unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .success();
+
+    let output = dir.path().join("output");
+    for pattern in ["../escaped.enc", "nested/escaped.enc"] {
+        get_cli_command()
+            .args(["batch-encrypt", "--key"])
+            .arg(dir.path().join("recipient.pub"))
+            .args(["--input-dir"])
+            .arg(&input)
+            .args(["--output-dir"])
+            .arg(&output)
+            .args(["--output-pattern", pattern])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Output pattern must produce a single filename",
+            ));
+        assert!(!output.exists());
+        assert!(!dir.path().join("escaped.enc").exists());
+    }
 }
 
 #[test]
