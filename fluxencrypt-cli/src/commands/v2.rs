@@ -164,7 +164,7 @@ pub fn decrypt_reader_to_file<R: Read>(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = fluxencrypt::secure_tempfile_in(parent)?;
     let bytes = cipher.decrypt_stream(private_key, reader, temp.as_file_mut())?;
     temp.as_file_mut().sync_all()?;
     temp.persist_noclobber(destination)
@@ -180,7 +180,7 @@ pub fn write_plaintext_noclobber(data: &[u8], output: &str) -> anyhow::Result<()
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = fluxencrypt::secure_tempfile_in(parent)?;
     temp.write_all(data)?;
     temp.as_file_mut().sync_all()?;
     temp.persist_noclobber(destination)
