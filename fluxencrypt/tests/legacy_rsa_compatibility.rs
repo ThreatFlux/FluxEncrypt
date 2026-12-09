@@ -5,7 +5,6 @@ use fluxencrypt::{Cryptum, HybridCipher};
 use std::path::Path;
 
 const PLAINTEXT: &[u8] = b"FluxEncrypt v0.8.5 legacy RSA-4096 fixture";
-const CIPHERTEXT: &[u8] = include_bytes!("fixtures/legacy_v085/ciphertext.bin");
 const FIXTURE_PASSWORD: &str = "fixture-only-password";
 
 fn fixture_dir() -> &'static Path {
@@ -13,6 +12,10 @@ fn fixture_dir() -> &'static Path {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/legacy_v085"
     ))
+}
+
+fn ciphertext_fixture() -> Vec<u8> {
+    std::fs::read(fixture_dir().join("ciphertext.bin")).expect("read frozen v0.8.5 ciphertext")
 }
 
 #[test]
@@ -26,14 +29,15 @@ fn published_v085_rsa_ciphertext_remains_decryptable() {
         .expect("load synthetic legacy private key");
     assert_eq!(private.key_size_bits(), 4096);
 
+    let ciphertext = ciphertext_fixture();
     let plaintext = HybridCipher::default()
-        .decrypt(&private, CIPHERTEXT)
+        .decrypt(&private, &ciphertext)
         .expect("decrypt frozen v0.8.5 ciphertext");
     assert_eq!(plaintext, PLAINTEXT);
 
     let plaintext = Cryptum::with_defaults()
         .expect("create compatibility API")
-        .decrypt(&private, CIPHERTEXT)
+        .decrypt(&private, &ciphertext)
         .expect("unified API decrypts frozen v0.8.5 ciphertext");
     assert_eq!(plaintext, PLAINTEXT);
 }
@@ -53,7 +57,7 @@ fn frozen_rsa_fixture_rejects_wrong_password_and_tampering() {
             Some(FIXTURE_PASSWORD),
         )
         .expect("load synthetic legacy private key");
-    let mut tampered = CIPHERTEXT.to_vec();
+    let mut tampered = ciphertext_fixture();
     *tampered.last_mut().expect("nonempty fixture") ^= 1;
     assert!(
         HybridCipher::default()
