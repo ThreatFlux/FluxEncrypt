@@ -117,11 +117,20 @@ let plaintext = cipher.decrypt_blob_async(pair.private_key(), &ciphertext).await
 assert_eq!(plaintext, b"hello");
 ```
 
+V2 async streams use at most 16 dedicated workers. When all are occupied,
+another stream call returns a retryable I/O `WouldBlock` error.
+
 Published v0.8.5 async RSA streams containing one unframed chunk can be
 recovered with `AsyncHybridCipher::decrypt_legacy_unframed_stream_async` or
 `AsyncFileStreamCipher::decrypt_legacy_unframed_file_async`. Current
 length-framed streams use `decrypt_stream_async` or `decrypt_file_async`.
-Older multi-chunk streams were not reliably decodable by the previous reader.
+For migration, construct the async cipher with the original writer's
+`Config::stream_chunk_size` when it exceeded the 64 KiB default. For example,
+an 80 KiB single chunk written with a 128 KiB setting needs that larger
+migration setting. The ciphertext read stays bounded to one configured
+plaintext chunk (at most 512 KiB) plus RSA/GCM overhead; larger input is
+rejected. Older multi-chunk streams were not reliably decodable by the previous
+reader.
 
 ### Legacy RSA Key Management
 

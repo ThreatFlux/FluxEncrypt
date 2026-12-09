@@ -192,7 +192,10 @@ impl AsyncHybridCipher {
     /// decryptable by the old reader. This explicit migration path buffers at
     /// most one configured chunk plus RSA/GCM overhead, authenticates it, and
     /// writes plaintext only after decryption succeeds. The reader must reach
-    /// EOF. Use decrypt_stream_async for current framed streams.
+    /// EOF. Restore the original writer's `stream_chunk_size` in `Config`
+    /// when migrating a chunk larger than the 64 KiB default. The read remains
+    /// bounded to at most 512 KiB of plaintext plus RSA/GCM overhead. Use
+    /// decrypt_stream_async for current framed streams.
     pub async fn decrypt_legacy_unframed_stream_async<R, W>(
         &self,
         private_key: &PrivateKey,
@@ -383,8 +386,10 @@ impl AsyncFileStreamCipher {
     /// Migrate a one-chunk unframed async RSA file from the previous writer.
     ///
     /// The complete bounded ciphertext is authenticated before this method
-    /// creates or replaces the destination. Current framed files use
-    /// decrypt_file_async instead.
+    /// creates or replaces the destination. Restore the original writer's
+    /// `stream_chunk_size` in `Config` for a chunk larger than the 64 KiB default;
+    /// the one-chunk read remains bounded at 512 KiB plus RSA/GCM overhead.
+    /// Current framed files use decrypt_file_async instead.
     pub async fn decrypt_legacy_unframed_file_async<P: AsRef<Path>>(
         &self,
         input_path: P,
@@ -648,8 +653,8 @@ mod tests {
         use fluxencrypt::keys::storage::KeyStorage;
 
         // A one-chunk async stream from v0.8.5 was exactly a HybridCipher blob.
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../fluxencrypt/tests/fixtures/legacy_v085");
+        let fixture =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_v085");
         let ciphertext = tokio::fs::read(fixture.join("ciphertext.bin"))
             .await
             .unwrap();

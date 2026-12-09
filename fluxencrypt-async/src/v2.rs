@@ -101,10 +101,16 @@ where
     W: AsyncWrite + Unpin,
     F: FnOnce(ChannelReader, &mut ChannelWriter) -> Result<u64> + Send + 'static,
 {
-    let permit = slots
-        .acquire_owned()
-        .await
-        .map_err(|error| FluxError::other(error.into()))?;
+    let permit = slots.try_acquire_owned().map_err(|error| {
+        if matches!(error, tokio::sync::TryAcquireError::NoPermits) {
+            FluxError::from(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "V2 async stream worker capacity exhausted; retry after an active stream completes",
+            ))
+        } else {
+            FluxError::stream("V2 async stream worker admission closed")
+        }
+    })?;
     let (input_tx, input_rx) = mpsc::channel(2);
     let (output_tx, mut output_rx) = mpsc::channel(2);
     let (result_tx, result_rx) = oneshot::channel();
@@ -118,7 +124,7 @@ where
             };
             let mut output = ChannelWriter(output_tx);
             let result = operation(input, &mut output).and_then(|count| {
-                output.flush()?;
+                // The core stream already flushed; only shutdown needs an ack.
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 output
                     .0
@@ -133,13 +139,16 @@ where
         .map_err(|error| FluxError::other(error.into()))?;
 
     let input = async move {
+        let mut scratch = vec![0; STREAM_CHUNK];
         loop {
-            let mut chunk = vec![0; STREAM_CHUNK];
             let count = tokio::select! {
                 _ = input_tx.closed() => return Ok::<(), io::Error>(()),
-                result = reader.read(&mut chunk) => match result {
+                result = reader.read(&mut scratch) => match result {
                     Ok(count) => count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     Err(error) => {
                         let _ = input_tx.send(Err(error)).await;
                         return Ok(());
@@ -149,8 +158,7 @@ where
             if count == 0 {
                 return Ok(());
             }
-            chunk.truncate(count);
-            if input_tx.send(Ok(chunk)).await.is_err() {
+            if input_tx.send(Ok(scratch[..count].to_vec())).await.is_err() {
                 return Ok(());
             }
         }
@@ -272,7 +280,8 @@ impl AsyncV2Cipher {
     /// Encrypt an async stream with one v2 envelope and authenticated records.
     ///
     /// The reader and writer are owned by the operation. They must be `Send`
-    /// for compatibility with the stream API.
+    /// for compatibility with the stream API. If all stream workers are busy,
+    /// admission returns an I/O `WouldBlock` error so callers can retry.
     pub async fn encrypt_stream_async<R, W>(
         &self,
         recipients: &[RecipientPublicKey],
@@ -296,6 +305,8 @@ impl AsyncV2Cipher {
     /// Authenticated records may be delivered before the terminal record is
     /// reached. A successful return proves that the complete stream was
     /// authenticated; an error means consumers must discard provisional output.
+    /// If all stream workers are busy, admission returns an I/O `WouldBlock`
+    /// error so callers can retry.
     pub async fn decrypt_stream_async<R, W>(
         &self,
         recipient: &RecipientPrivateKey,
@@ -364,6 +375,7 @@ impl Default for AsyncV2Cipher {
 mod tests {
     use super::*;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -802,6 +814,221 @@ mod tests {
                 "{} retained idle reader after cancellation",
                 if decrypt { "decrypt" } else { "encrypt" }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn connected_stream_rejects_full_worker_capacity_without_deadlock() {
+        // One slot is the minimal equivalent of sixteen producers occupying all
+        // sixteen global slots before their connected consumers can start.
+        let slots = Arc::new(Semaphore::new(1));
+        let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+        let public = pair.public_key().clone();
+        let (ciphertext_writer, ciphertext_reader) = tokio::io::duplex(1);
+        let producer_slots = slots.clone();
+        let producer = tokio::spawn(async move {
+            run_stream_with_slots(
+                tokio::io::empty(),
+                ciphertext_writer,
+                move |input, output| V2Cipher::default().encrypt_stream(&[public], input, output),
+                producer_slots,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("producer must acquire the only worker slot");
+
+        let private = pair.private_key().clone();
+        let consumer = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_stream_with_slots(
+                ciphertext_reader,
+                tokio::io::sink(),
+                move |input, output| V2Cipher::default().decrypt_stream(&private, input, output),
+                slots,
+            ),
+        )
+        .await;
+        producer.abort();
+        let _ = producer.await;
+        let error = consumer
+            .expect("connected consumer must not wait for a producer-held slot")
+            .unwrap_err();
+        assert!(
+            matches!(error, FluxError::IoError { source } if source.kind() == io::ErrorKind::WouldBlock),
+            "full worker capacity must return a retryable WouldBlock error"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_transport_reads_enqueue_sized_chunks() {
+        let input = vec![0xa5; 21];
+        let count = run_stream_with_slots(
+            FragmentedReader::new(input, 7),
+            tokio::io::sink(),
+            |mut reader, _output| {
+                let mut buffer = [0u8; 7];
+                let mut total = 0u64;
+                loop {
+                    let read = Read::read(&mut reader, &mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let capacity = reader.current.get_ref().capacity();
+                    if capacity > 64 {
+                        return Err(FluxError::stream(format!(
+                            "transport retained {capacity} bytes for a {read}-byte chunk"
+                        )));
+                    }
+                    total += read as u64;
+                }
+                Ok(total)
+            },
+            Arc::new(Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 21);
+    }
+
+    struct InterruptedStormReader {
+        remaining: usize,
+        started: Option<oneshot::Sender<()>>,
+        peer_ran: Arc<AtomicBool>,
+        observed_peer: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for InterruptedStormReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if let Some(started) = this.started.take() {
+                let _ = started.send(());
+            }
+            if this.remaining > 0 {
+                this.remaining -= 1;
+                if this.peer_ran.load(Ordering::SeqCst) {
+                    this.observed_peer.store(true, Ordering::SeqCst);
+                }
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_interrupted_reads_yield_to_peer_task() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let peer_ran = Arc::new(AtomicBool::new(false));
+        let observed_peer = Arc::new(AtomicBool::new(false));
+        let peer_marker = peer_ran.clone();
+        let peer = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            peer_marker.store(true, Ordering::SeqCst);
+        });
+        let reader = InterruptedStormReader {
+            remaining: 10_000,
+            started: Some(started_tx),
+            peer_ran,
+            observed_peer: observed_peer.clone(),
+        };
+        let count = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_stream_with_slots(
+                reader,
+                tokio::io::sink(),
+                |mut reader, _output| {
+                    let mut drained = Vec::new();
+                    Read::read_to_end(&mut reader, &mut drained)?;
+                    Ok(drained.len() as u64)
+                },
+                Arc::new(Semaphore::new(1)),
+            ),
+        )
+        .await
+        .expect("interrupted reads must not stall the runtime")
+        .unwrap();
+        peer.await.unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            observed_peer.load(Ordering::SeqCst),
+            "an always-ready Interrupted reader must yield to other tasks"
+        );
+    }
+
+    struct FailSecondFlushWriter {
+        flushes: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for FailSecondFlushWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let count = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+            if count > 1 {
+                Poll::Ready(Err(io::Error::other("second flush failed")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_stream_flushes_transport_once_then_shuts_down() {
+        let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+        let cipher = AsyncV2Cipher::default();
+        let mut sealed = Vec::new();
+        V2Cipher::default()
+            .encrypt_stream(&[pair.public_key().clone()], &b"payload"[..], &mut sealed)
+            .unwrap();
+        for decrypt in [false, true] {
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            let writer = FailSecondFlushWriter {
+                flushes: flushes.clone(),
+                shutdowns: shutdowns.clone(),
+            };
+            let count = if decrypt {
+                cipher
+                    .decrypt_stream_async(
+                        pair.private_key(),
+                        FragmentedReader::new(sealed.clone(), 31),
+                        writer,
+                    )
+                    .await
+            } else {
+                cipher
+                    .encrypt_stream_async(
+                        &[pair.public_key().clone()],
+                        FragmentedReader::new(b"payload".to_vec(), 7),
+                        writer,
+                    )
+                    .await
+            }
+            .unwrap();
+            assert_eq!(count, 7);
+            assert_eq!(flushes.load(Ordering::SeqCst), 1);
+            assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
         }
     }
 
