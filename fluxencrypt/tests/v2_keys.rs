@@ -2,6 +2,16 @@
 
 use fluxencrypt::v2::{RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, RecipientSuite};
 
+const ASSIGNED_SUITE_IDS: [(RecipientSuite, u16); 7] = [
+    (RecipientSuite::HybridP256MlKem768, 0x0050),
+    (RecipientSuite::HybridP384MlKem1024, 0x0051),
+    (RecipientSuite::P256, 0x0010),
+    (RecipientSuite::P384, 0x0011),
+    (RecipientSuite::MlKem512, 0x0040),
+    (RecipientSuite::MlKem768, 0x0041),
+    (RecipientSuite::MlKem1024, 0x0042),
+];
+
 const ALL_SUITES: [RecipientSuite; 7] = [
     RecipientSuite::HybridP256MlKem768,
     RecipientSuite::HybridP384MlKem1024,
@@ -18,8 +28,9 @@ fn default_and_suite_registry_are_explicit() {
         RecipientSuite::default(),
         RecipientSuite::HybridP256MlKem768
     );
-    for suite in ALL_SUITES {
-        assert_eq!(RecipientSuite::from_id(suite.id()).unwrap(), suite);
+    for (suite, wire_id) in ASSIGNED_SUITE_IDS {
+        assert_eq!(suite.id(), wire_id);
+        assert_eq!(RecipientSuite::from_id(wire_id).unwrap(), suite);
         assert!(!suite.name().is_empty());
     }
     assert!(RecipientSuite::from_id(0xffff).is_err());

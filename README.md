@@ -201,13 +201,16 @@ fluxencrypt-cli keygen --output-dir ./keys
 
 # Generate a P-384 + ML-KEM-1024 key or base64-encoded bundles.
 fluxencrypt-cli keygen --output-dir ./archive-keys --suite hybrid-p384-mlkem1024
-fluxencrypt-cli keygen --output-dir ./keys --base64
+fluxencrypt-cli keygen --output-dir ./base64-keys --base64
+
+# Generate an independent recipient with the default suite for multi-recipient examples.
+fluxencrypt-cli keygen --output-dir ./share-keys
 
 # Select the PQ-only family (ML-KEM-768 is its default).
 fluxencrypt-cli keygen --output-dir ./pq-keys --suite pq-only
 
 # Encrypt a file for one or more recipients.
-fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input document.pdf --output document.fxe
+fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --recipient ./share-keys/fluxencrypt_key.pub --input document.pdf --output document.fxe
 
 # Encrypt string data directly (outputs base64 by default)
 fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --data "Hello, World!"
@@ -215,7 +218,7 @@ fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --data "Hello, World!"
 # Files are binary v2 envelopes; direct data is base64 by default.
 
 # Decrypt a file  
-fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.fek --input document.fxe --output document.pdf
+fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.fek --input document.fxe --output document_restored.pdf
 
 # Decrypt base64 string data directly
 fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.fek --data "base64encodeddata..."
@@ -225,10 +228,10 @@ fluxencrypt-cli keygen --legacy-rsa --output-dir ./legacy-keys
 fluxencrypt-cli decrypt --key ./legacy-keys/fluxencrypt_key.pem --input old.enc --output old.data
 
 # Batch encrypt multiple files for the same recipient set
-fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input-dir ./documents --output-dir ./encrypted
+fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./share-keys/fluxencrypt_key.pub --input-dir ./documents --output-dir ./encrypted
 
 # Stream encrypt large files
-fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.fxe
+fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./share-keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.fxe
 ```
 
 V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a protected key store or restricted filesystem permissions. `verify` with a private key checks the authenticated terminal record. A stream reader may receive authenticated records before whole-stream completion and must discard them if the operation later returns an error. See [v2 wire format and threat model](docs/security/v2-encryption.md).

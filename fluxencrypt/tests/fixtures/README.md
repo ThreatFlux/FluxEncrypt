@@ -12,9 +12,9 @@ extract adds the published standalone receiver tuple.
 
 | Fixture | KEM ID | KDF ID | AEAD ID | SHA-256 |
 | --- | --- | --- | --- | --- |
-| `hpke-mlkem768-p256.json` | `0x0050` | `0x0010` | `0x0002` | `080b2f2aea19b8ada7cfdd8ac98f0c162d8cbf3a5815fc2c1411d08c` |
-| `hpke-mlkem1024-p384.json` | `0x0051` | `0x0002` | `0x0002` | `f5df483205ed8bcb3409b6c3b1d8add4815c98fb2fdd2ddd87b296a0a3373de2` |
-| `hpke-mlkem512.json` | `0x0040` | `0x0001` | `0x0001` | `1a50567145b1b1cab49adb8138d557e4b8898edaab2373c9a532b5e63f639571` |
+| `hpke-mlkem768-p256.json` | `0x0050` | `0x0010` | `0x0002` | `5734ddf7ea9440b1a5ae6231a44451b44c213a413c8874680d9a52b0018c94e0` |
+| `hpke-mlkem1024-p384.json` | `0x0051` | `0x0002` | `0x0002` | `db5a5d28ae89320f9c06e7c0fee0e452c996ed176beb89d4efe080345a6bcde8` |
+| `hpke-mlkem512.json` | `0x0040` | `0x0001` | `0x0001` | `bc98ada6a168ee2cc0611608fb1083520ee75622348937fb094ff349c9399a37` |
 
 The ML-KEM-512 published tuple uses AES-128-GCM. FluxEncrypt's v2 data and
 DEK wrapping policy uses AES-256-GCM; the test verifies KEM/HPKE receiver
