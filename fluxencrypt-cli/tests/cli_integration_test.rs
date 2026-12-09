@@ -1,6 +1,7 @@
 //! Integration tests for FluxEncrypt CLI commands.
 
 use assert_cmd::Command;
+use fluxencrypt::{RecipientPublicKey, RecipientSuite};
 use predicates::prelude::*;
 use std::fs;
 use tempfile::tempdir;
@@ -36,6 +37,27 @@ fn test_keygen_default_v2_hybrid() {
 }
 
 #[test]
+fn test_v2_feedback_interactive_suite_not_ignored() {
+    let dir = tempdir().unwrap();
+    get_cli_command()
+        .args([
+            "keygen",
+            "--interactive",
+            "--suite",
+            "pq-only",
+            "--output-dir",
+        ])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--interactive cannot be combined with --suite",
+        ));
+    assert!(!dir.path().join("recipient.pub").exists());
+}
+
+#[test]
 fn test_keygen_explicit_legacy_rsa() {
     let dir = tempdir().unwrap();
     get_cli_command()
@@ -51,16 +73,16 @@ fn test_keygen_explicit_legacy_rsa() {
 #[test]
 fn test_v2_suite_selection_and_blob_roundtrip() {
     let suites = [
-        "hybrid-p256-mlkem768",
-        "hybrid-p384-mlkem1024",
-        "p256",
-        "p384",
-        "mlkem512",
-        "mlkem768",
-        "mlkem1024",
-        "pq-only",
+        ("hybrid-p256-mlkem768", RecipientSuite::HybridP256MlKem768),
+        ("hybrid-p384-mlkem1024", RecipientSuite::HybridP384MlKem1024),
+        ("p256", RecipientSuite::P256),
+        ("p384", RecipientSuite::P384),
+        ("mlkem512", RecipientSuite::MlKem512),
+        ("mlkem768", RecipientSuite::MlKem768),
+        ("mlkem1024", RecipientSuite::MlKem1024),
+        ("pq-only", RecipientSuite::MlKem768),
     ];
-    for (index, suite) in suites.iter().enumerate() {
+    for (index, (suite, expected)) in suites.iter().enumerate() {
         let dir = tempdir().unwrap();
         let name = format!("suite{index}");
         get_cli_command()
@@ -71,6 +93,13 @@ fn test_v2_suite_selection_and_blob_roundtrip() {
             .success();
         let public = dir.path().join(format!("{name}.pub"));
         let private = dir.path().join(format!("{name}.fek"));
+        let public_bundle = fs::read(&public).unwrap();
+        assert_eq!(
+            RecipientPublicKey::from_bytes(&public_bundle)
+                .unwrap()
+                .suite(),
+            *expected
+        );
         let ciphertext = dir.path().join("ciphertext.bin");
         get_cli_command()
             .args(["encrypt", "--key"])

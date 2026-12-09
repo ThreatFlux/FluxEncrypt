@@ -144,6 +144,11 @@ fn execute_v2(cmd: KeygenCommand) -> CommandResult {
             "Password-protected v2 private key export is not available; choose a protected key store"
         ));
     }
+    if cmd.interactive && cmd.suite.is_some() {
+        return Err(anyhow::anyhow!(
+            "--interactive cannot be combined with --suite"
+        ));
+    }
     let suite = if cmd.interactive {
         const LABELS: [&str; 7] = [
             "P-256 + ML-KEM-768 (default)",
@@ -930,6 +935,72 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn expected_current_acl_ace_count() -> u32 {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+            TOKEN_USER, TokenUser, WinLocalSystemSid,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        struct Token(HANDLE);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                // SAFETY: OpenProcessToken returned this owned handle.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        let mut handle = null_mut();
+        // SAFETY: The process pseudo-handle is valid and handle is writable.
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) },
+            0
+        );
+        let token = Token(handle);
+        let mut bytes = 0u32;
+        // SAFETY: This call obtains the required TOKEN_USER buffer size.
+        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut bytes) };
+        assert!((bytes as usize) >= size_of::<TOKEN_USER>());
+        let mut user = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: The aligned buffer has at least bytes writable bytes.
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    user.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                )
+            },
+            0
+        );
+        // SAFETY: Successful GetTokenInformation populated TOKEN_USER at this aligned start.
+        let user_sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+        assert!(!user_sid.is_null());
+
+        let mut system = [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        let mut system_bytes = SECURITY_MAX_SID_SIZE;
+        // SAFETY: The aligned buffer has SECURITY_MAX_SID_SIZE writable bytes.
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    null_mut(),
+                    system.as_mut_ptr().cast(),
+                    &mut system_bytes,
+                )
+            },
+            0
+        );
+        // SAFETY: Both SID buffers are valid and remain live through this comparison.
+        unsafe { private_acl_ace_count(user_sid, system.as_mut_ptr().cast()) }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn v2_private_key_acl_coalesces_equal_sids() {
         use std::mem::size_of;
@@ -1064,8 +1135,11 @@ mod tests {
             },
             0
         );
+        // The user and SYSTEM are the same principal when this test runs as
+        // LocalSystem, so the protected DACL correctly contains one ACE.
         assert_eq!(
-            info.AceCount, 2,
+            info.AceCount,
+            expected_current_acl_ace_count(),
             "private file must grant only user and SYSTEM"
         );
 
