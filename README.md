@@ -117,6 +117,12 @@ let plaintext = cipher.decrypt_blob_async(pair.private_key(), &ciphertext).await
 assert_eq!(plaintext, b"hello");
 ```
 
+Published v0.8.5 async RSA streams containing one unframed chunk can be
+recovered with `AsyncHybridCipher::decrypt_legacy_unframed_stream_async` or
+`AsyncFileStreamCipher::decrypt_legacy_unframed_file_async`. Current
+length-framed streams use `decrypt_stream_async` or `decrypt_file_async`.
+Older multi-chunk streams were not reliably decodable by the previous reader.
+
 ### Legacy RSA Key Management
 
 The following `EnvSecretProvider`, `HybridCipher`, and `KeyPair` APIs retain the original RSA format for compatibility. V2 key bundles use `RecipientPublicKey::from_bytes` and `RecipientPrivateKey::from_bytes`; authenticate public bundles before encryption and keep private bundles in protected storage.
