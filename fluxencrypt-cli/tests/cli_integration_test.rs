@@ -164,6 +164,88 @@ fn test_v2_multi_recipient_file_roundtrip_and_wrong_key() {
 }
 
 #[test]
+fn test_v2_batch_glob_preserves_nested_paths() {
+    let dir = tempdir().unwrap();
+    let inputs = dir.path().join("inputs");
+    fs::create_dir_all(inputs.join("a")).unwrap();
+    fs::create_dir_all(inputs.join("b")).unwrap();
+    fs::write(inputs.join("a/report.txt"), "A").unwrap();
+    fs::write(inputs.join("b/report.txt"), "B").unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .success();
+
+    let public = dir.path().join("recipient.pub");
+    let private = dir.path().join("recipient.fek");
+    let encrypted = dir.path().join("encrypted");
+    let input_glob = inputs.join("**").join("*.txt");
+    get_cli_command()
+        .args(["batch-encrypt", "--key"])
+        .arg(&public)
+        .args(["--input-dir"])
+        .arg(&input_glob)
+        .args(["--output-dir"])
+        .arg(&encrypted)
+        .assert()
+        .success();
+    assert!(encrypted.join("a/report.txt.enc").exists());
+    assert!(encrypted.join("b/report.txt.enc").exists());
+
+    let decrypted = dir.path().join("decrypted");
+    let encrypted_glob = encrypted.join("**").join("*.enc");
+    get_cli_command()
+        .args(["batch-decrypt", "--key"])
+        .arg(&private)
+        .args(["--input-dir"])
+        .arg(&encrypted_glob)
+        .args(["--output-dir"])
+        .arg(&decrypted)
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(decrypted.join("a/report.txt")).unwrap(),
+        "A"
+    );
+    assert_eq!(
+        fs::read_to_string(decrypted.join("b/report.txt")).unwrap(),
+        "B"
+    );
+}
+
+#[test]
+fn test_v2_batch_glob_flatten_rejects_collisions() {
+    let dir = tempdir().unwrap();
+    let inputs = dir.path().join("inputs");
+    fs::create_dir_all(inputs.join("a")).unwrap();
+    fs::create_dir_all(inputs.join("b")).unwrap();
+    fs::write(inputs.join("a/report.txt"), "A").unwrap();
+    fs::write(inputs.join("b/report.txt"), "B").unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .success();
+
+    let flattened = dir.path().join("flattened");
+    get_cli_command()
+        .args(["batch-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input-dir"])
+        .arg(inputs.join("**").join("*.txt"))
+        .args(["--output-dir"])
+        .arg(&flattened)
+        .arg("--flatten")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Output path overlaps"));
+    assert!(!flattened.exists());
+}
+
+#[test]
 fn test_v2_stream_batch_verify_and_info() {
     let dir = tempdir().unwrap();
     get_cli_command()

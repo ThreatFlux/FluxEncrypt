@@ -308,6 +308,54 @@ fn finish_v2_batch(
     Ok(())
 }
 
+fn v2_input_root(input_dir: &str) -> PathBuf {
+    let path = Path::new(input_dir);
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    if path.is_file() {
+        return path.parent().unwrap_or(Path::new("")).to_path_buf();
+    }
+
+    // A glob's static directory prefix is the root for preserved paths.
+    // For example, "documents/**/*.txt" preserves everything below "documents".
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if name.contains(['*', '?', '[']) {
+            break;
+        }
+        root.push(component.as_os_str());
+    }
+    root
+}
+
+fn v2_relative_parent(input: &Path, root: &Path, flatten: bool) -> anyhow::Result<PathBuf> {
+    if flatten {
+        return Ok(PathBuf::new());
+    }
+    let relative = if root.as_os_str().is_empty() {
+        input
+    } else {
+        input.strip_prefix(root).map_err(|_| {
+            anyhow::anyhow!(
+                "Input path {} is outside batch root {}",
+                input.display(),
+                root.display()
+            )
+        })?
+    };
+    let mut parent = PathBuf::new();
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        match component {
+            std::path::Component::Normal(part) => parent.push(part),
+            std::path::Component::CurDir => {}
+            _ => return Err(anyhow::anyhow!("Input path has an unsafe parent component")),
+        }
+    }
+    Ok(parent)
+}
+
 fn v2_paths(
     files: &[PathBuf],
     input_dir: &str,
@@ -316,7 +364,7 @@ fn v2_paths(
     flatten: bool,
     encrypt: bool,
 ) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-    let input_root = Path::new(input_dir);
+    let input_root = v2_input_root(input_dir);
     let output_root = Path::new(output_dir);
     let mut used = HashSet::new();
     let input_paths: HashSet<&PathBuf> = files.iter().collect();
@@ -344,21 +392,7 @@ fn v2_paths(
                 "Output pattern must produce a single filename"
             ));
         }
-        let relative_parent = if flatten || !input_root.is_dir() {
-            Path::new("").to_path_buf()
-        } else {
-            input
-                .strip_prefix(input_root)
-                .ok()
-                .and_then(Path::parent)
-                .unwrap_or(Path::new(""))
-                .components()
-                .filter_map(|component| match component {
-                    std::path::Component::Normal(part) => Some(part),
-                    _ => None,
-                })
-                .collect()
-        };
+        let relative_parent = v2_relative_parent(input, &input_root, flatten)?;
         let output = output_root.join(relative_parent).join(output_name);
         if input_paths.contains(&output) || !used.insert(output.clone()) {
             return Err(anyhow::anyhow!(
