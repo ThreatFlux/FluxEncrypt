@@ -216,6 +216,34 @@ fn test_v2_batch_glob_preserves_nested_paths() {
 }
 
 #[test]
+fn test_v2_batch_relative_glob_preserves_nested_paths() {
+    let dir = tempdir().unwrap();
+    let inputs = dir.path().join("inputs");
+    fs::create_dir_all(inputs.join("a")).unwrap();
+    fs::create_dir_all(inputs.join("b")).unwrap();
+    fs::write(inputs.join("a/report.txt"), "A").unwrap();
+    fs::write(inputs.join("b/report.txt"), "B").unwrap();
+    get_cli_command()
+        .args(["keygen", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "recipient"])
+        .assert()
+        .success();
+
+    let encrypted = dir.path().join("encrypted");
+    get_cli_command()
+        .current_dir(dir.path())
+        .args(["batch-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input-dir", "inputs/**/*.txt", "--output-dir"])
+        .arg(&encrypted)
+        .assert()
+        .success();
+    assert!(encrypted.join("a/report.txt.enc").exists());
+    assert!(encrypted.join("b/report.txt.enc").exists());
+}
+
+#[test]
 fn test_v2_batch_glob_flatten_rejects_collisions() {
     let dir = tempdir().unwrap();
     let inputs = dir.path().join("inputs");
