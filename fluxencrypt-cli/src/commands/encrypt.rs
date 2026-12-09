@@ -108,7 +108,7 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
             }
         }
         InputSource::EnvFile(path) => {
-            let plaintext = fs::read(path)?;
+            let plaintext = read_v2_blob_input(fs::File::open(path)?)?;
             let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
             if let Some(output) = cmd.output {
                 write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
@@ -118,7 +118,7 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
             }
         }
         InputSource::Stdin => {
-            let plaintext = read_stdin_data()?;
+            let plaintext = read_v2_blob_input(io::stdin().lock())?;
             let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
             if let Some(output) = cmd.output {
                 write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
@@ -129,6 +129,21 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
         }
     }
     Ok(())
+}
+
+fn read_v2_blob_input(reader: impl Read) -> anyhow::Result<Vec<u8>> {
+    let limit = fluxencrypt::v2::MAX_BLOB_BYTES;
+    let mut plaintext = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut plaintext)?;
+    if plaintext.len() > limit {
+        anyhow::bail!("V2 blob plaintext exceeds {limit} bytes");
+    }
+    if plaintext.is_empty() {
+        anyhow::bail!("No input data provided");
+    }
+    Ok(plaintext)
 }
 
 fn encrypt_file(

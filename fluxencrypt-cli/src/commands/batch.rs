@@ -151,8 +151,16 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
     let input_files =
         prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
-    for path in &input_files {
-        crate::commands::v2::reject_v2_file(path)?;
+    let mut eligible_files = Vec::with_capacity(input_files.len());
+    let mut rejected_files = Vec::new();
+    for path in input_files {
+        match crate::commands::v2::reject_v2_file(&path) {
+            Ok(()) => eligible_files.push(path),
+            Err(error) if cmd.continue_on_error => {
+                rejected_files.push((path, error.to_string()));
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     // Create processor and configuration
@@ -160,16 +168,17 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
-        setup_progress_bar(&input_files, "Decrypting files".to_string())?;
+        setup_progress_bar(&eligible_files, "Decrypting files".to_string())?;
 
     // Process files
-    let result = processor.decrypt_files(
-        &input_files,
+    let mut result = processor.decrypt_files(
+        &eligible_files,
         cmd.output_dir.as_str().into(),
         &private_key,
         &batch_config,
         Some(progress_callback),
     )?;
+    result.failed_files.extend(rejected_files);
 
     main_pb.finish_with_message("Decryption completed");
     display_batch_results("Decryption", &result, start_time.elapsed());
@@ -242,39 +251,44 @@ where
         let process = || {
             paths
                 .par_iter()
-                .map(|(input, output)| {
-                    if let Some(parent) = output.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    Ok((input.clone(), run(input, output)))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|(input, output)| v2_run_one(input, output, &run))
+                .collect::<Vec<_>>()
         };
-        return if let Some(limit) = max_parallel {
+        return Ok(if let Some(limit) = max_parallel {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(limit)
                 .build()?
                 .install(process)
         } else {
             process()
-        };
+        });
     }
     #[cfg(not(feature = "parallel"))]
     let _ = max_parallel;
     let mut results = Vec::with_capacity(paths.len());
     for (input, output) in paths {
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let result = run(input, output);
+        let (input, result) = v2_run_one(input, output, &run);
         if !continue_on_error {
             result
                 .as_ref()
                 .map_err(|error| anyhow::anyhow!("{}: {error}", input.display()))?;
         }
-        results.push((input.clone(), result));
+        results.push((input, result));
     }
     Ok(results)
+}
+
+fn v2_run_one<F>(input: &Path, output: &Path, run: &F) -> V2FileResult
+where
+    F: Fn(&Path, &Path) -> anyhow::Result<u64>,
+{
+    let result = (|| {
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        run(input, output)
+    })();
+    (input.to_path_buf(), result)
 }
 
 fn finish_v2_batch(

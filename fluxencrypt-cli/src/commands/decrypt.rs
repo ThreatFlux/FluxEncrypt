@@ -7,7 +7,7 @@ use colored::*;
 use fluxencrypt::{Cryptum, RecipientPrivateKey, V2Cipher, cryptum};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
 /// Decrypt a file or data
@@ -189,6 +189,55 @@ pub fn execute(cmd: DecryptCommand) -> CommandResult {
     }
 }
 
+fn read_v2_encoded_input(reader: impl Read) -> anyhow::Result<String> {
+    let wire_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES;
+    let encoded_limit = wire_limit.div_ceil(3) * 4;
+    let mut encoded = Vec::new();
+    reader
+        .take((encoded_limit + 1) as u64)
+        .read_to_end(&mut encoded)?;
+    if encoded.len() > encoded_limit {
+        anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+    }
+    let encoded = String::from_utf8(encoded)?;
+    if encoded.trim().is_empty() {
+        anyhow::bail!("No input data provided");
+    }
+    Ok(encoded)
+}
+
+fn write_v2_output(data: &[u8], output: &Option<String>, source: &str) -> CommandResult {
+    if let Some(path) = output {
+        crate::commands::v2::write_plaintext_noclobber(data, path)?;
+        println!(
+            "{} Successfully decrypted {} to {}",
+            "✓".green().bold(),
+            source,
+            path.cyan()
+        );
+        Ok(())
+    } else {
+        io::stdout().write_all(data)?;
+        Ok(())
+    }
+}
+
+fn decrypt_v2_base64(
+    cipher: &V2Cipher,
+    key: &RecipientPrivateKey,
+    encoded: &str,
+    output: &Option<String>,
+    source: &str,
+) -> CommandResult {
+    let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
+    if encoded.len() > encoded_limit {
+        anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+    }
+    let ciphertext = decode_base64_data(encoded)?;
+    let plaintext = cipher.decrypt_blob(key, &ciphertext)?;
+    write_v2_output(&plaintext, output, source)
+}
+
 fn execute_v2(cmd: DecryptCommand, key: RecipientPrivateKey) -> CommandResult {
     let cipher = V2Cipher::default();
     match determine_input_source(&cmd) {
@@ -196,33 +245,28 @@ fn execute_v2(cmd: DecryptCommand, key: RecipientPrivateKey) -> CommandResult {
             let mut file = fs::File::open(&path)?;
             let mut magic = [0u8; 4];
             file.read_exact(&mut magic)?;
+            let reader = Cursor::new(magic).chain(file);
             if &magic == fluxencrypt::v2::ENVELOPE_MAGIC {
                 if let Some(output) = &cmd.output {
-                    crate::commands::v2::decrypt_file(&cipher, &key, &path, output)?;
+                    crate::commands::v2::decrypt_reader_to_file(&cipher, &key, reader, output)?;
                     println!("Authenticated and decrypted {path} to {output}");
                 } else {
                     // Stdout is a streaming sink: verified records may precede a later error.
-                    cipher.decrypt_stream(&key, fs::File::open(path)?, io::stdout().lock())?;
+                    cipher.decrypt_stream(&key, reader, io::stdout().lock())?;
                 }
             } else if cmd.raw {
                 return Err(anyhow::anyhow!("Invalid v2 envelope magic"));
             } else {
-                let encoded = fs::read_to_string(path)?;
-                let ciphertext = decode_base64_data(&encoded)?;
-                let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
-                write_output(&plaintext, &cmd.output, "v2 data")?;
+                let encoded = read_v2_encoded_input(reader)?;
+                decrypt_v2_base64(&cipher, &key, &encoded, &cmd.output, "v2 data")?;
             }
         }
         InputSource::DirectData(data) => {
-            let ciphertext = decode_base64_data(&data)?;
-            let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
-            write_output(&plaintext, &cmd.output, "v2 data")?;
+            decrypt_v2_base64(&cipher, &key, &data, &cmd.output, "v2 data")?;
         }
         InputSource::Stdin => {
-            let encoded = read_from_stdin()?;
-            let ciphertext = decode_base64_data(&encoded)?;
-            let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
-            write_output(&plaintext, &cmd.output, "v2 stdin data")?;
+            let encoded = read_v2_encoded_input(io::stdin().lock())?;
+            decrypt_v2_base64(&cipher, &key, &encoded, &cmd.output, "v2 stdin data")?;
         }
     }
     Ok(())

@@ -3,7 +3,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxencrypt::{RecipientPrivateKey, RecipientPublicKey, V2Cipher};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -87,6 +87,13 @@ pub fn private_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPrivate
     Ok(Some(RecipientPrivateKey::from_bytes(&decoded)?))
 }
 
+fn ensure_output_parent(output: &str) -> anyhow::Result<()> {
+    if let Some(parent) = Path::new(output).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
 /// Encrypt an entire file as one authenticated v2 segment.
 pub fn encrypt_file(
     cipher: &V2Cipher,
@@ -94,6 +101,7 @@ pub fn encrypt_file(
     input: &str,
     output: &str,
 ) -> anyhow::Result<u64> {
+    ensure_output_parent(output)?;
     Ok(cipher.encrypt_file(public_keys, Path::new(input), Path::new(output))?)
 }
 
@@ -104,7 +112,45 @@ pub fn decrypt_file(
     input: &str,
     output: &str,
 ) -> anyhow::Result<u64> {
+    ensure_output_parent(output)?;
     Ok(cipher.decrypt_file(private_key, Path::new(input), Path::new(output))?)
+}
+
+/// Authenticate from a single opened input and publish only after terminal validation.
+pub fn decrypt_reader_to_file<R: Read>(
+    cipher: &V2Cipher,
+    private_key: &RecipientPrivateKey,
+    reader: R,
+    output: &str,
+) -> anyhow::Result<u64> {
+    ensure_output_parent(output)?;
+    let destination = Path::new(output);
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let bytes = cipher.decrypt_stream(private_key, reader, temp.as_file_mut())?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist_noclobber(destination)
+        .map_err(|error| error.error)?;
+    Ok(bytes)
+}
+
+/// Publish authenticated blob plaintext without replacing an existing file.
+pub fn write_plaintext_noclobber(data: &[u8], output: &str) -> anyhow::Result<()> {
+    ensure_output_parent(output)?;
+    let destination = Path::new(output);
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(data)?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist_noclobber(destination)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Parse a user-facing fixed suite name without allowing arbitrary pairings.

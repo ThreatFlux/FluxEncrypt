@@ -72,7 +72,12 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
             .stream_chunk_size(cmd.chunk_size)
             .build()?;
         let cipher = V2Cipher::new(config);
-        crate::commands::v2::encrypt_file(&cipher, &recipients, &cmd.input, &cmd.output)?;
+        let start_time = Instant::now();
+        let bytes =
+            crate::commands::v2::encrypt_file(&cipher, &recipients, &cmd.input, &cmd.output)?;
+        if cmd.verbose {
+            display_operation_results("Streaming Encryption", bytes, start_time.elapsed(), true);
+        }
         println!(
             "Encrypted {} to {} with v2 authenticated stream",
             cmd.input, cmd.output
@@ -121,7 +126,12 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
 pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
     if let Some(key) = crate::commands::v2::private_key(Some(&cmd.key))? {
         validate_stream_input(&cmd.input)?;
-        crate::commands::v2::decrypt_file(&V2Cipher::default(), &key, &cmd.input, &cmd.output)?;
+        let start_time = Instant::now();
+        let bytes =
+            crate::commands::v2::decrypt_file(&V2Cipher::default(), &key, &cmd.input, &cmd.output)?;
+        if cmd.verbose {
+            display_operation_results("Streaming Decryption", bytes, start_time.elapsed(), true);
+        }
         println!(
             "Authenticated and decrypted {} to {}",
             cmd.input, cmd.output
