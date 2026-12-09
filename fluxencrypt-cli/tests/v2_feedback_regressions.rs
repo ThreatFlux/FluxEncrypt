@@ -293,3 +293,143 @@ fn test_v2_feedback_single_writer_fifo_decrypt_to_file() {
 fn test_v2_feedback_single_writer_fifo_decrypt_to_stdout() {
     run_fifo_decrypt(false);
 }
+
+#[cfg(unix)]
+fn run_one_writer_fifo(
+    mut command: std::process::Command,
+    fifo: &Path,
+    payload: Vec<u8>,
+) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    assert!(
+        StdCommand::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fifo_path = fifo.to_path_buf();
+    let writer = thread::spawn(move || {
+        let mut pipe = fs::OpenOptions::new().write(true).open(fifo_path).unwrap();
+        pipe.write_all(&payload).unwrap();
+    });
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait();
+            writer.join().unwrap();
+            panic!("single-writer FIFO command timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_legacy_key_fifo_is_read_once() {
+    use std::process::Command as StdCommand;
+
+    let dir = tempdir().unwrap();
+    cli()
+        .args(["keygen", "--key-size", "2048", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "legacy"])
+        .assert()
+        .success();
+    let binary = assert_cmd::cargo::cargo_bin!("fluxencrypt-cli");
+    let public_fifo = dir.path().join("public.fifo");
+    let ciphertext = dir.path().join("ciphertext.b64");
+    let mut encrypt = StdCommand::new(binary);
+    encrypt
+        .args(["encrypt", "--key"])
+        .arg(&public_fifo)
+        .args(["--data", "single key read", "--output"])
+        .arg(&ciphertext);
+    let result = run_one_writer_fifo(
+        encrypt,
+        &public_fifo,
+        fs::read(dir.path().join("legacy.pub")).unwrap(),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let private_fifo = dir.path().join("private.fifo");
+    let plaintext = dir.path().join("plaintext.txt");
+    let mut decrypt = StdCommand::new(binary);
+    decrypt
+        .args(["decrypt", "--key"])
+        .arg(&private_fifo)
+        .args(["--input"])
+        .arg(&ciphertext)
+        .args(["--output"])
+        .arg(&plaintext);
+    let result = run_one_writer_fifo(
+        decrypt,
+        &private_fifo,
+        fs::read(dir.path().join("legacy.pem")).unwrap(),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(plaintext).unwrap(), "single key read");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_legacy_ciphertext_fifo_is_read_once() {
+    use std::process::Command as StdCommand;
+
+    let dir = tempdir().unwrap();
+    cli()
+        .args(["keygen", "--key-size", "2048", "--output-dir"])
+        .arg(dir.path())
+        .args(["--name", "legacy"])
+        .assert()
+        .success();
+    let binary = assert_cmd::cargo::cargo_bin!("fluxencrypt-cli");
+    let ciphertext = dir.path().join("ciphertext.raw");
+    cli()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("legacy.pub"))
+        .args(["--data", "one writer", "--output"])
+        .arg(&ciphertext)
+        .arg("--raw")
+        .assert()
+        .success();
+    let fifo = dir.path().join("ciphertext.fifo");
+    let mut decrypt = StdCommand::new(binary);
+    decrypt
+        .args(["decrypt", "--key"])
+        .arg(dir.path().join("legacy.pem"))
+        .args(["--input"])
+        .arg(&fifo)
+        .arg("--raw");
+    let result = run_one_writer_fifo(decrypt, &fifo, fs::read(ciphertext).unwrap());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.ends_with(b"one writer"));
+}

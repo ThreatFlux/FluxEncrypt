@@ -37,7 +37,7 @@ fn key_data(path: Option<&str>, variable: &str) -> anyhow::Result<Option<Vec<u8>
             Err(error) => return Err(error.into()),
         },
     };
-    if Path::new(&value).is_file() {
+    if Path::new(&value).exists() {
         Ok(Some(fs::read(value)?))
     } else {
         Ok(Some(value.into_bytes()))
@@ -53,27 +53,43 @@ fn decoded_v2_bundle(bytes: &[u8]) -> Option<Vec<u8>> {
     decoded.starts_with(KEY_MAGIC).then_some(decoded)
 }
 
-/// Load a typed v2 public key when the supplied key is a v2 bundle.
-pub fn public_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPublicKey>> {
+/// A single read of an explicitly supplied public key, retaining legacy bytes.
+pub enum PublicKeyInput {
+    V2(RecipientPublicKey),
+    Legacy(Vec<u8>),
+}
+
+/// A single read of an explicitly supplied private key, zeroizing legacy bytes.
+pub enum PrivateKeyInput {
+    V2(RecipientPrivateKey),
+    Legacy(Zeroizing<Vec<u8>>),
+}
+
+pub fn selected_public_key(path: Option<&str>) -> anyhow::Result<Option<PublicKeyInput>> {
     let Some(bytes) = key_data(path, "FLUXENCRYPT_PUBLIC_KEY")? else {
         return Ok(None);
     };
-    let Some(bundle) = decoded_v2_bundle(&bytes) else {
-        return Ok(None);
-    };
-    Ok(Some(RecipientPublicKey::from_bytes(&bundle)?))
+    match decoded_v2_bundle(&bytes) {
+        Some(bundle) => Ok(Some(PublicKeyInput::V2(RecipientPublicKey::from_bytes(
+            &bundle,
+        )?))),
+        None => Ok(Some(PublicKeyInput::Legacy(bytes))),
+    }
 }
 
-/// Load a typed v2 private key when the supplied key is a v2 bundle.
-pub fn private_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPrivateKey>> {
-    let Some(bytes) = key_data(path, "FLUXENCRYPT_PRIVATE_KEY")? else {
-        return Ok(None);
-    };
-    let bytes = Zeroizing::new(bytes);
-    if bytes.starts_with(KEY_MAGIC) {
-        return Ok(Some(RecipientPrivateKey::from_bytes(&bytes)?));
+/// Load a typed v2 public key when the supplied key is a v2 bundle.
+pub fn public_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPublicKey>> {
+    match selected_public_key(path)? {
+        Some(PublicKeyInput::V2(key)) => Ok(Some(key)),
+        _ => Ok(None),
     }
-    let encoded = match std::str::from_utf8(&bytes) {
+}
+
+fn v2_private_key(bytes: &[u8]) -> anyhow::Result<Option<RecipientPrivateKey>> {
+    if bytes.starts_with(KEY_MAGIC) {
+        return Ok(Some(RecipientPrivateKey::from_bytes(bytes)?));
+    }
+    let encoded = match std::str::from_utf8(bytes) {
         Ok(value) => value.trim(),
         Err(_) => return Ok(None),
     };
@@ -85,6 +101,25 @@ pub fn private_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPrivate
         return Ok(None);
     }
     Ok(Some(RecipientPrivateKey::from_bytes(&decoded)?))
+}
+
+pub fn selected_private_key(path: Option<&str>) -> anyhow::Result<Option<PrivateKeyInput>> {
+    let Some(bytes) = key_data(path, "FLUXENCRYPT_PRIVATE_KEY")? else {
+        return Ok(None);
+    };
+    let bytes = Zeroizing::new(bytes);
+    match v2_private_key(&bytes)? {
+        Some(key) => Ok(Some(PrivateKeyInput::V2(key))),
+        None => Ok(Some(PrivateKeyInput::Legacy(bytes))),
+    }
+}
+
+/// Load a typed v2 private key when the supplied key is a v2 bundle.
+pub fn private_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPrivateKey>> {
+    match selected_private_key(path)? {
+        Some(PrivateKeyInput::V2(key)) => Ok(Some(key)),
+        _ => Ok(None),
+    }
 }
 
 fn ensure_output_parent(output: &str) -> anyhow::Result<()> {

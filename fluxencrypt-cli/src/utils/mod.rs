@@ -37,7 +37,11 @@ pub fn create_output_directory(path: &Path) -> CommandResult {
 /// The loaded public key
 pub fn load_public_key(key_path: Option<&str>) -> anyhow::Result<PublicKey> {
     let key_data = load_key_data(key_path, "FLUXENCRYPT_PUBLIC_KEY", "public key")?;
-    let decoded_data = decode_key_data_if_needed(&key_data)?;
+    parse_public_key_data(&key_data)
+}
+
+pub fn parse_public_key_data(key_data: &[u8]) -> anyhow::Result<PublicKey> {
+    let decoded_data = decode_key_data_if_needed(key_data)?;
     parse_public_key(&decoded_data)
 }
 
@@ -115,9 +119,15 @@ pub fn load_private_key(
     password: Option<&str>,
 ) -> anyhow::Result<PrivateKey> {
     let key_data = load_key_data(key_path, "FLUXENCRYPT_PRIVATE_KEY", "private key")?;
-    let decoded_data = decode_key_data_if_needed(&key_data)?;
-    let key_str = convert_key_data_to_string(&decoded_data)?;
+    parse_private_key_data(&key_data, password)
+}
 
+pub fn parse_private_key_data(
+    key_data: &[u8],
+    password: Option<&str>,
+) -> anyhow::Result<PrivateKey> {
+    let decoded_data = decode_key_data_if_needed(key_data)?;
+    let key_str = convert_key_data_to_string(&decoded_data)?;
     validate_encryption_password(&key_str, password)?;
     parse_private_key(&key_str, password)
 }

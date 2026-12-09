@@ -102,9 +102,13 @@ pub struct BatchDecryptCommand {
 }
 
 pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
-    if let Some(key) = crate::commands::v2::public_key(Some(&cmd.key))? {
-        return execute_v2_encrypt(cmd, key);
-    }
+    let key_data = match crate::commands::v2::selected_public_key(Some(&cmd.key))? {
+        Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
+            return execute_v2_encrypt(cmd, key);
+        }
+        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => bytes,
+        None => return Err(anyhow::anyhow!("Public key is required")),
+    };
     if !cmd.recipients.is_empty() {
         return Err(anyhow::anyhow!(
             "Additional recipients require a v2 primary public key"
@@ -114,7 +118,7 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
     let start_time = Instant::now();
 
     // Load key and find files
-    let public_key = load_public_key(&cmd.key)
+    let public_key = load_public_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))?;
     let input_files = prepare_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
 
@@ -140,14 +144,18 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
 }
 
 pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
-    if let Some(key) = crate::commands::v2::private_key(Some(&cmd.key))? {
-        return execute_v2_decrypt(cmd, key);
-    }
+    let key_data = match crate::commands::v2::selected_private_key(Some(&cmd.key))? {
+        Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
+            return execute_v2_decrypt(cmd, key);
+        }
+        Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => bytes,
+        None => return Err(anyhow::anyhow!("Private key is required")),
+    };
     println!("{} Starting batch decryption...", "⚡".yellow().bold());
     let start_time = Instant::now();
 
     // Load key and find files
-    let private_key = load_private_key(&cmd.key)
+    let private_key = load_private_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
     let input_files =
         prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
@@ -419,35 +427,29 @@ fn v2_paths(
     Ok(paths)
 }
 
-fn load_public_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
-    let key_data = fs::read(key_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
-
+fn load_public_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
     let parser = KeyParser::new();
 
     // Try to detect the format
     let format = parser
-        .detect_format(&key_data)
+        .detect_format(key_data)
         .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
 
     parser
-        .parse_public_key(&key_data, format)
+        .parse_public_key(key_data, format)
         .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
 }
 
-fn load_private_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
-    let key_data = fs::read(key_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
-
+fn load_private_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
     let parser = KeyParser::new();
 
     // Try to detect the format
     let format = parser
-        .detect_format(&key_data)
+        .detect_format(key_data)
         .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
 
     parser
-        .parse_private_key(&key_data, format)
+        .parse_private_key(key_data, format)
         .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
 }
 

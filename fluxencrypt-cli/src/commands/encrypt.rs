@@ -53,16 +53,22 @@ pub struct EncryptCommand {
 pub fn execute(cmd: EncryptCommand) -> CommandResult {
     validate_arguments(&cmd)?;
 
-    if let Some(primary) = crate::commands::v2::public_key(cmd.key.as_deref())? {
-        return execute_v2(cmd, primary);
-    }
+    let key_input = crate::commands::v2::selected_public_key(cmd.key.as_deref())?;
+    let public_key = match key_input {
+        Some(crate::commands::v2::PublicKeyInput::V2(primary)) => {
+            return execute_v2(cmd, primary);
+        }
+        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => {
+            crate::utils::parse_public_key_data(&bytes)
+                .map_err(|error| anyhow::anyhow!("Failed to load public key: {error}"))?
+        }
+        None => load_public_key(cmd.key.as_deref())?,
+    };
     if !cmd.recipients.is_empty() {
         return Err(anyhow::anyhow!(
             "Additional recipients require a v2 primary public key"
         ));
     }
-
-    let public_key = load_public_key(cmd.key.as_deref())?;
     let cryptum = create_cryptum_instance()?;
 
     match determine_input_source(&cmd) {

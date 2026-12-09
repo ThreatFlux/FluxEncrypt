@@ -76,9 +76,17 @@ fn handle_file_input(
     file_path: &str,
     cmd: &DecryptCommand,
     private_key: &fluxencrypt::keys::PrivateKey,
+    reader: impl Read,
 ) -> CommandResult {
     if let Some(ref output_file) = cmd.output {
-        decrypt_file(cryptum, file_path, output_file, private_key, cmd.raw)?;
+        decrypt_file(
+            cryptum,
+            file_path,
+            output_file,
+            private_key,
+            cmd.raw,
+            reader,
+        )?;
         println!(
             "{} Successfully decrypted {} to {}",
             "✓".green().bold(),
@@ -86,7 +94,7 @@ fn handle_file_input(
             output_file.cyan()
         );
     } else {
-        decrypt_file_to_stdout(cryptum, file_path, private_key, cmd.raw)?;
+        decrypt_file_to_stdout(cryptum, file_path, private_key, cmd.raw, reader)?;
     }
     Ok(())
 }
@@ -164,24 +172,33 @@ fn write_output(data: &[u8], output: &Option<String>, source_description: &str) 
 pub fn execute(cmd: DecryptCommand) -> CommandResult {
     validate_arguments(&cmd)?;
 
-    if let Some(key) = crate::commands::v2::private_key(cmd.key.as_deref())? {
-        if cmd.password.is_some() {
-            return Err(anyhow::anyhow!(
-                "Password protection is not used by this v2 key bundle"
-            ));
+    let key_input = crate::commands::v2::selected_private_key(cmd.key.as_deref())?;
+    let private_key = match key_input {
+        Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
+            if cmd.password.is_some() {
+                return Err(anyhow::anyhow!(
+                    "Password protection is not used by this v2 key bundle"
+                ));
+            }
+            return execute_v2(cmd, key);
         }
-        return execute_v2(cmd, key);
-    }
-
-    let private_key = load_private_key(&cmd)?;
+        Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => {
+            crate::utils::parse_private_key_data(&bytes, cmd.password.as_deref())
+                .map_err(|error| anyhow::anyhow!("Failed to load private key: {error}"))?
+        }
+        None => load_private_key(&cmd)?,
+    };
     let cryptum = create_cryptum_instance()?;
 
-    if let InputSource::File(path) = determine_input_source(&cmd) {
-        crate::commands::v2::reject_v2_file(Path::new(&path))?;
-    }
-
     match determine_input_source(&cmd) {
-        InputSource::File(file_path) => handle_file_input(&cryptum, &file_path, &cmd, &private_key),
+        InputSource::File(file_path) => {
+            let mut file = fs::File::open(&file_path)?;
+            let mut magic = [0u8; 4];
+            file.read_exact(&mut magic)?;
+            crate::commands::v2::reject_v2_bytes(&magic)?;
+            let reader = Cursor::new(magic).chain(file);
+            handle_file_input(&cryptum, &file_path, &cmd, &private_key, reader)
+        }
         InputSource::DirectData(data) => {
             handle_direct_data(&cryptum, &data, &cmd.output, &private_key)
         }
@@ -278,16 +295,31 @@ fn decrypt_file(
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     raw_input: bool,
+    reader: impl Read,
 ) -> CommandResult {
     validate_input_file_exists(input_path)?;
     let file_size = get_file_size(input_path)?;
 
     if is_small_file(file_size) {
-        decrypt_small_file(cryptum, input_path, output_path, private_key, raw_input)
+        decrypt_small_file(
+            cryptum,
+            input_path,
+            output_path,
+            private_key,
+            raw_input,
+            reader,
+        )
     } else if raw_input {
-        decrypt_large_raw_file(cryptum, input_path, output_path, private_key, file_size)
+        decrypt_large_raw_file(
+            cryptum,
+            input_path,
+            output_path,
+            private_key,
+            file_size,
+            reader,
+        )
     } else {
-        decrypt_large_base64_file(cryptum, input_path, output_path, private_key)
+        decrypt_large_base64_file(cryptum, input_path, output_path, private_key, reader)
     }
 }
 
@@ -317,8 +349,9 @@ fn decrypt_small_file(
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     raw_input: bool,
+    reader: impl Read,
 ) -> CommandResult {
-    let file_data = read_file_data(input_path)?;
+    let file_data = read_file_data(reader)?;
     let ciphertext = prepare_ciphertext(&file_data, raw_input)?;
     let plaintext = decrypt_data(cryptum, private_key, &ciphertext)?;
 
@@ -339,8 +372,9 @@ fn decrypt_large_base64_file(
     input_path: &str,
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
+    reader: impl Read,
 ) -> CommandResult {
-    let file_data = read_file_as_string(input_path)?;
+    let file_data = read_file_as_string(reader)?;
     let ciphertext = decode_base64_data(&file_data)?;
 
     let pb = create_progress_bar(ciphertext.len() as u64);
@@ -365,12 +399,21 @@ fn decrypt_large_raw_file(
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     file_size: u64,
+    reader: impl Read,
 ) -> CommandResult {
     let pb = create_progress_bar(file_size);
     let progress_callback = create_progress_callback(pb.clone());
-
+    let output_path_ref = Path::new(output_path);
+    if let Some(parent) = output_path_ref
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let output_file = fs::File::create(output_path_ref)?;
     let bytes_processed = cryptum
-        .decrypt_file_with_progress(input_path, output_path, private_key, progress_callback)
+        .stream_cipher()
+        .decrypt_stream(private_key, reader, output_file, Some(progress_callback))
         .map_err(|e| anyhow::anyhow!("File decryption failed: {}", e))?;
 
     pb.finish_with_message("Decryption complete");
@@ -385,12 +428,20 @@ fn decrypt_large_raw_file(
     Ok(())
 }
 
-fn read_file_data(input_path: &str) -> anyhow::Result<Vec<u8>> {
-    fs::read(input_path).map_err(|e| anyhow::anyhow!("Failed to read input file: {}", e))
+fn read_file_data(mut reader: impl Read) -> anyhow::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader
+        .read_to_end(&mut data)
+        .map_err(|e| anyhow::anyhow!("Failed to read input file: {}", e))?;
+    Ok(data)
 }
 
-fn read_file_as_string(input_path: &str) -> anyhow::Result<String> {
-    fs::read_to_string(input_path).map_err(|e| anyhow::anyhow!("Failed to read input file: {}", e))
+fn read_file_as_string(mut reader: impl Read) -> anyhow::Result<String> {
+    let mut data = String::new();
+    reader
+        .read_to_string(&mut data)
+        .map_err(|e| anyhow::anyhow!("Failed to read input file: {}", e))?;
+    Ok(data)
 }
 
 fn prepare_ciphertext(file_data: &[u8], raw_input: bool) -> anyhow::Result<Vec<u8>> {
@@ -432,10 +483,11 @@ fn decrypt_file_to_stdout(
     input_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     raw_input: bool,
+    reader: impl Read,
 ) -> CommandResult {
     validate_input_file_exists(input_path)?;
 
-    let file_data = read_file_data(input_path)?;
+    let file_data = read_file_data(reader)?;
     let encrypted_data = prepare_ciphertext(&file_data, raw_input)?;
     let decrypted_data = decrypt_data(cryptum, private_key, &encrypted_data)?;
 
