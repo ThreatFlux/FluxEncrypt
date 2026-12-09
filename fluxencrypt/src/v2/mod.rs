@@ -342,7 +342,7 @@ impl V2Cipher {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut temp = crate::secure_tempfile_in(parent)?;
         let count = run(temp.as_file_mut())?;
         temp.as_file_mut().sync_all()?;
         temp.persist_noclobber(destination)
@@ -860,6 +860,134 @@ fn open_record<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod staging_regressions {
+        use super::*;
+
+        #[test]
+        fn stage_file_preserves_existing_destination_and_cleans_up() {
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("output");
+            std::fs::write(&destination, b"existing").unwrap();
+            let cipher = V2Cipher::default();
+            let mut ran = false;
+            let result = cipher.stage_file(&destination, |file| {
+                ran = true;
+                assert_eq!(file.metadata()?.len(), 0);
+                file.write_all(b"replacement")?;
+                Ok(11)
+            });
+            assert!(ran);
+            assert!(matches!(result, Err(FluxError::IoError { .. })));
+            assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+            std::fs::remove_file(&destination).unwrap();
+            assert_eq!(
+                cipher
+                    .stage_file(&destination, |file| {
+                        file.write_all(b"verified")?;
+                        Ok(8)
+                    })
+                    .unwrap(),
+                8
+            );
+            assert_eq!(std::fs::read(&destination).unwrap(), b"verified");
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn decrypt_file_cleans_up_plaintext_when_terminal_validation_fails() {
+            let directory = tempfile::tempdir().unwrap();
+            let input = directory.path().join("input");
+            let destination = directory.path().join("output");
+            let cipher = V2Cipher::default();
+            let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+            let encoded = cipher
+                .encrypt_blob(&[pair.public_key().clone()], b"payload")
+                .unwrap();
+            let mut bad_tag = encoded.clone();
+            *bad_tag.last_mut().unwrap() ^= 1;
+            let mut trailing = encoded.clone();
+            trailing.push(0);
+            for invalid in [&encoded[..encoded.len() - 1], &bad_tag[..], &trailing[..]] {
+                std::fs::write(&input, invalid).unwrap();
+                assert!(
+                    cipher
+                        .decrypt_file(pair.private_key(), &input, &destination)
+                        .is_err()
+                );
+                assert!(!destination.exists());
+                assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn stage_file_acl_excludes_inherited_users_read_before_plaintext() {
+            use crate::secure_temp::tests::assert_file_acl;
+
+            let directory = tempfile::tempdir().unwrap();
+            let grant = std::process::Command::new("icacls")
+                .arg(directory.path())
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+                .output()
+                .unwrap();
+            assert!(
+                grant.status.success(),
+                "icacls failed: {}",
+                String::from_utf8_lossy(&grant.stderr)
+            );
+            // Prove the directory would expose an ordinary temp file to Users.
+            let probe = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            assert_file_acl(probe.as_file(), false);
+            probe.close().unwrap();
+
+            let destination = directory.path().join("output");
+            let cipher = V2Cipher::default();
+            let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+            let encoded = cipher
+                .encrypt_blob(&[pair.public_key().clone()], b"payload")
+                .unwrap();
+            let mut inspected = false;
+            let result = cipher.stage_file(&destination, |file| {
+                assert_eq!(file.metadata()?.len(), 0);
+                // This inspection runs before decrypt_stream can write a byte.
+                assert_file_acl(file, true);
+                inspected = true;
+                let result = cipher.decrypt_stream(
+                    pair.private_key(),
+                    &encoded[..encoded.len() - 1],
+                    &mut *file,
+                );
+                assert!(result.is_err());
+                assert_eq!(
+                    file.metadata()?.len(),
+                    7,
+                    "exercise cleanup after plaintext write"
+                );
+                result
+            });
+            assert!(inspected, "staging never reached the ACL inspection");
+            assert!(result.is_err());
+            assert!(!destination.exists());
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+
+            assert_eq!(
+                cipher
+                    .stage_file(&destination, |file| {
+                        assert_eq!(file.metadata()?.len(), 0);
+                        assert_file_acl(file, true);
+                        cipher.decrypt_stream(pair.private_key(), &encoded[..], file)
+                    })
+                    .unwrap(),
+                7
+            );
+            assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+            assert_file_acl(&File::open(&destination).unwrap(), true);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
 
     mod io_regressions {
         use std::io::BufWriter;

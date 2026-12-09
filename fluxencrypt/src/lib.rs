@@ -50,6 +50,10 @@ pub mod encryption;
 pub mod env;
 pub mod error;
 pub mod keys;
+// Windows file creation needs a descriptor installed atomically via Win32.
+// Keep the audited FFI isolated behind a safe constructor in this module.
+#[cfg_attr(windows, allow(unsafe_code))]
+mod secure_temp;
 pub mod stream;
 pub mod symmetric;
 pub mod v2;
@@ -58,6 +62,7 @@ pub mod v2;
 pub use config::Config;
 pub use encryption::HybridCipher;
 pub use error::{FluxError, Result};
+pub use secure_temp::secure_tempfile_in;
 pub use symmetric::SymmetricCipher;
 pub use v2::{
     RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, RecipientSuite, V2Cipher, V2Header,
