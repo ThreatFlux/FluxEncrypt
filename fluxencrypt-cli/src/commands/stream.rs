@@ -3,7 +3,7 @@
 use crate::commands::CommandResult;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{config::Config, keys::parsing::KeyParser, stream::FileStreamCipher};
+use fluxencrypt::{V2Cipher, config::Config, keys::parsing::KeyParser, stream::FileStreamCipher};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::path::Path;
@@ -22,6 +22,10 @@ pub struct StreamEncryptCommand {
     /// Public key file path
     #[arg(short, long)]
     key: String,
+
+    /// Additional v2 public recipient key; may be repeated
+    #[arg(long = "recipient")]
+    recipients: Vec<String>,
 
     /// Chunk size in bytes (default: 1MB)
     #[arg(long, default_value = "1048576")]
@@ -56,6 +60,30 @@ pub struct StreamDecryptCommand {
 }
 
 pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
+    if let Some(key) = crate::commands::v2::public_key(Some(&cmd.key))? {
+        validate_stream_input(&cmd.input)?;
+        let mut recipients = vec![key];
+        for path in &cmd.recipients {
+            let recipient = crate::commands::v2::public_key(Some(path))?
+                .ok_or_else(|| anyhow::anyhow!("Expected a v2 public recipient key: {path}"))?;
+            recipients.push(recipient);
+        }
+        let config = Config::builder()
+            .stream_chunk_size(cmd.chunk_size)
+            .build()?;
+        let cipher = V2Cipher::new(config);
+        crate::commands::v2::encrypt_file(&cipher, &recipients, &cmd.input, &cmd.output)?;
+        println!(
+            "Encrypted {} to {} with v2 authenticated stream",
+            cmd.input, cmd.output
+        );
+        return Ok(());
+    }
+    if !cmd.recipients.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Additional recipients require a v2 primary public key"
+        ));
+    }
     println!("{} Starting streaming encryption...", "🔒".green().bold());
     let start_time = Instant::now();
 
@@ -91,10 +119,20 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
 }
 
 pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
+    if let Some(key) = crate::commands::v2::private_key(Some(&cmd.key))? {
+        validate_stream_input(&cmd.input)?;
+        crate::commands::v2::decrypt_file(&V2Cipher::default(), &key, &cmd.input, &cmd.output)?;
+        println!(
+            "Authenticated and decrypted {} to {}",
+            cmd.input, cmd.output
+        );
+        return Ok(());
+    }
     println!("{} Starting streaming decryption...", "🔓".yellow().bold());
     let start_time = Instant::now();
 
     validate_stream_input(&cmd.input)?;
+    crate::commands::v2::reject_v2_file(Path::new(&cmd.input))?;
     let private_key = load_stream_private_key(&cmd.key)?;
     let file_size = get_stream_file_size(&cmd.input)?;
 

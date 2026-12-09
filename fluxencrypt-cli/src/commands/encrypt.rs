@@ -4,7 +4,7 @@ use crate::commands::CommandResult;
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{Cryptum, cryptum};
+use fluxencrypt::{Cryptum, RecipientPublicKey, V2Cipher, cryptum};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{self, Read};
@@ -33,6 +33,10 @@ pub struct EncryptCommand {
     #[arg(short, long)]
     key: Option<String>,
 
+    /// Additional v2 public recipient key; may be repeated
+    #[arg(long = "recipient")]
+    recipients: Vec<String>,
+
     /// Data to encrypt directly (alternative to input file or stdin)
     #[arg(short, long)]
     data: Option<String>,
@@ -48,6 +52,15 @@ pub struct EncryptCommand {
 
 pub fn execute(cmd: EncryptCommand) -> CommandResult {
     validate_arguments(&cmd)?;
+
+    if let Some(primary) = crate::commands::v2::public_key(cmd.key.as_deref())? {
+        return execute_v2(cmd, primary);
+    }
+    if !cmd.recipients.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Additional recipients require a v2 primary public key"
+        ));
+    }
 
     let public_key = load_public_key(cmd.key.as_deref())?;
     let cryptum = create_cryptum_instance()?;
@@ -68,6 +81,53 @@ pub fn execute(cmd: EncryptCommand) -> CommandResult {
         }
     }
 
+    Ok(())
+}
+
+fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult {
+    let mut recipients = vec![primary];
+    for path in &cmd.recipients {
+        let key = crate::commands::v2::public_key(Some(path))?
+            .ok_or_else(|| anyhow::anyhow!("Recipient key is not a v2 public bundle: {path}"))?;
+        recipients.push(key);
+    }
+    let cipher = V2Cipher::default();
+    match determine_input_source(&cmd) {
+        InputSource::File(input) => {
+            let output = require_output_file(cmd.output)?;
+            crate::commands::v2::encrypt_file(&cipher, &recipients, &input, &output)?;
+            println!("Encrypted {input} to {output} with v2 authenticated file format");
+        }
+        InputSource::DirectData(data) => {
+            let ciphertext = cipher.encrypt_blob(&recipients, data.as_bytes())?;
+            if let Some(output) = cmd.output {
+                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
+                print_file_success_message(&output, cmd.raw, "v2 data");
+            } else {
+                print_encoded_to_stdout(&ciphertext);
+            }
+        }
+        InputSource::EnvFile(path) => {
+            let plaintext = fs::read(path)?;
+            let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
+            if let Some(output) = cmd.output {
+                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
+                print_file_success_message(&output, cmd.raw, "v2 environment file");
+            } else {
+                print_encoded_to_stdout(&ciphertext);
+            }
+        }
+        InputSource::Stdin => {
+            let plaintext = read_stdin_data()?;
+            let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
+            if let Some(output) = cmd.output {
+                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
+                print_file_success_message(&output, cmd.raw, "v2 stdin data");
+            } else {
+                print_encoded_to_stdout(&ciphertext);
+            }
+        }
+    }
     Ok(())
 }
 

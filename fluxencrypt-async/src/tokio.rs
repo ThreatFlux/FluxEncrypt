@@ -106,7 +106,10 @@ impl AsyncHybridCipher {
 
         while let Some(chunk) = read_next_chunk(&mut reader, &mut stream_state).await? {
             let encrypted_chunk = encrypt_chunk_blocking(public_key, &chunk, self).await?;
-
+            let encrypted_length = u32::try_from(encrypted_chunk.len()).map_err(|_| {
+                FluxError::invalid_input("Encrypted legacy chunk exceeds the framing limit")
+            })?;
+            writer.write_all(&encrypted_length.to_be_bytes()).await?;
             writer.write_all(&encrypted_chunk).await?;
             stream_state.add_processed(chunk.len() as u64);
 
@@ -140,15 +143,35 @@ impl AsyncHybridCipher {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut stream_state = StreamState::new(self.cipher.config().stream_chunk_size);
+        let max_chunk_size = self
+            .cipher
+            .config()
+            .memory_limit_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| FluxError::config("Memory limit is too large"))?;
 
-        while let Some(chunk) = read_next_chunk(&mut reader, &mut stream_state).await? {
-            let decrypted_chunk = decrypt_chunk_blocking(private_key, &chunk, self).await?;
+        loop {
+            let mut length_bytes = [0u8; 4];
+            if reader.read(&mut length_bytes[..1]).await? == 0 {
+                break;
+            }
+            reader.read_exact(&mut length_bytes[1..]).await?;
+            let encrypted_length = u32::from_be_bytes(length_bytes) as usize;
+            if encrypted_length == 0 || encrypted_length > max_chunk_size {
+                return Err(FluxError::invalid_input(format!(
+                    "Invalid encrypted chunk size: {encrypted_length} bytes (allowed range: 1..={max_chunk_size})"
+                )));
+            }
+            let mut encrypted_chunk = vec![0u8; encrypted_length];
+            reader.read_exact(&mut encrypted_chunk).await?;
+            let decrypted_chunk =
+                decrypt_chunk_blocking(private_key, &encrypted_chunk, self).await?;
 
             writer.write_all(&decrypted_chunk).await?;
-            stream_state.add_processed(chunk.len() as u64);
+            stream_state.add_processed(encrypted_length as u64);
 
             if let Some(ref callback) = progress {
                 callback(stream_state.total_processed, stream_state.total_processed).await;
@@ -445,6 +468,7 @@ async fn decrypt_chunk_blocking(
 mod tests {
     use super::*;
     use fluxencrypt::keys::KeyPair;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn test_async_cipher_creation() {
@@ -475,5 +499,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plaintext.to_vec(), decrypted);
+    }
+
+    #[tokio::test]
+    async fn legacy_async_stream_interoperates_with_sync_framing() {
+        let keypair = KeyPair::generate(2048).unwrap();
+        let async_cipher = AsyncHybridCipher::default();
+        let sync_cipher = fluxencrypt::stream::StreamCipher::default();
+        let plaintext = b"A legacy RSA stream can cross read boundaries.";
+
+        let mut sync_ciphertext = Vec::new();
+        sync_cipher
+            .encrypt_stream(
+                keypair.public_key(),
+                std::io::Cursor::new(plaintext),
+                &mut sync_ciphertext,
+                None,
+            )
+            .unwrap();
+        let (mut input_writer, input_reader) = tokio::io::duplex(1024);
+        input_writer.write_all(&sync_ciphertext).await.unwrap();
+        drop(input_writer);
+        let (output_writer, mut output_reader) = tokio::io::duplex(1024);
+        async_cipher
+            .decrypt_stream_async(keypair.private_key(), input_reader, output_writer, None)
+            .await
+            .unwrap();
+        let mut recovered = Vec::new();
+        output_reader.read_to_end(&mut recovered).await.unwrap();
+        assert_eq!(recovered, plaintext);
+
+        let (mut input_writer, input_reader) = tokio::io::duplex(1024);
+        input_writer.write_all(plaintext).await.unwrap();
+        drop(input_writer);
+        let (output_writer, mut output_reader) = tokio::io::duplex(1024);
+        async_cipher
+            .encrypt_stream_async(keypair.public_key(), input_reader, output_writer, None)
+            .await
+            .unwrap();
+        let mut async_ciphertext = Vec::new();
+        output_reader
+            .read_to_end(&mut async_ciphertext)
+            .await
+            .unwrap();
+        let mut recovered = Vec::new();
+        sync_cipher
+            .decrypt_stream(
+                keypair.private_key(),
+                std::io::Cursor::new(async_ciphertext),
+                &mut recovered,
+                None,
+            )
+            .unwrap();
+        assert_eq!(recovered, plaintext);
+    }
+
+    #[tokio::test]
+    async fn legacy_async_stream_rejects_partial_length_prefix() {
+        let keypair = KeyPair::generate(2048).unwrap();
+        let cipher = AsyncHybridCipher::default();
+        let (mut input_writer, input_reader) = tokio::io::duplex(16);
+        input_writer.write_all(&[0, 0]).await.unwrap();
+        drop(input_writer);
+        let (output_writer, _) = tokio::io::duplex(16);
+        assert!(
+            cipher
+                .decrypt_stream_async(keypair.private_key(), input_reader, output_writer, None)
+                .await
+                .is_err()
+        );
     }
 }

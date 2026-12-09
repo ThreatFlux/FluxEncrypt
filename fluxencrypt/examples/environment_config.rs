@@ -1,7 +1,6 @@
-//! Environment configuration example.
+//! Environment secret lookup example. Never print private key material.
 
 use fluxencrypt::env::EnvSecretProvider;
-use std::env;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -9,29 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("FluxEncrypt Environment Configuration Example");
     println!("============================================");
 
-    // Set up example environment variables
-    // SAFETY: Single-threaded example; no concurrent env var access.
-    unsafe {
-        env::set_var("FLUX_PUBLIC_KEY", "example-public-key-data");
-        env::set_var("FLUX_PRIVATE_KEY", "example-private-key-data");
-    }
-
     let provider = EnvSecretProvider::with_prefix("FLUX");
-
-    if let Some(public_data) = provider.get_optional_string("PUBLIC_KEY") {
-        println!("✓ Found public key in environment: {}", public_data);
-    }
-
-    if let Some(private_data) = provider.get_optional_string("PRIVATE_KEY") {
-        println!("✓ Found private key in environment: {}", private_data);
-    }
-
-    // Clean up
-    // SAFETY: Single-threaded example; no concurrent env var access.
-    unsafe {
-        env::remove_var("FLUX_PUBLIC_KEY");
-        env::remove_var("FLUX_PRIVATE_KEY");
-    }
+    println!("Public key configured: {}", provider.has_var("PUBLIC_KEY"));
+    println!(
+        "Private key configured: {}",
+        provider.has_var("PRIVATE_KEY")
+    );
 
     Ok(())
 }

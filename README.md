@@ -8,7 +8,7 @@
 [![Documentation](https://docs.rs/fluxencrypt/badge.svg)](https://docs.rs/fluxencrypt)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A high-performance, secure encryption SDK for Rust applications, providing both hybrid encryption capabilities and streaming data protection with enterprise-grade security features.
+A Rust SDK and CLI for recipient encryption of blobs, files, and streams. New v2 keys use P-256 + ML-KEM-768 hybrid HPKE to wrap one AES-256-GCM data key per file or segment. Existing RSA ciphertext remains readable through the legacy APIs.
 
 ## Authors
 
@@ -21,30 +21,31 @@ A high-performance, secure encryption SDK for Rust applications, providing both 
 ## Features
 
 ### 🔐 Core Encryption
-- **Hybrid Encryption**: Combines RSA-OAEP and AES-GCM for optimal security and performance
-- **AES-256-GCM**: Fast symmetric encryption with authenticated encryption
-- **RSA-OAEP**: Secure asymmetric encryption with optimal padding (4096-bit keys by default)
+- **Versioned recipient envelope**: P-256 + ML-KEM-768 by default; P-384 + ML-KEM-1024, P-256, P-384, and ML-KEM-512/768/1024 are explicit choices
+- **AES-256-GCM records**: One fresh data key per file or bounded segment, with an authenticated header and terminal record
+- **Multiple recipients**: One independent HPKE wrap per recipient around the same data key
+- **Legacy RSA-OAEP**: Explicit key selection retains access to existing data
 - **Symmetric Cipher**: Simple AES-256-GCM for secret storage (API tokens, MFA secrets, etc.)
 - **Key Derivation**: PBKDF2 and Argon2 support for secure key generation
 - **Base64 Encoding**: Default base64 output for easy handling in text environments
-- **Unified API**: `Cryptum` provides a single interface for all encryption operations
+- **Unified API**: `Cryptum` exposes v2 methods alongside its source-compatible RSA methods
 
 ### 🚀 Performance
 - **Stream Processing**: Handle large files and data streams efficiently
 - **Batch Operations**: Process multiple files with parallel execution
-- **Memory Safety**: Zero-copy operations where possible
+- **Bounded Memory**: Files and streams are processed in bounded records
 - **Hardware Acceleration**: Leverages hardware crypto instructions
 
 ### 🔧 Developer Experience
 - **Simple API**: Intuitive interface for common use cases
 - **Flexible Configuration**: Customizable security parameters
 - **String Data Support**: Direct encryption/decryption of string data via CLI
-- **Multiple Output Formats**: Base64 (default) and raw binary output options
+- **Multiple Output Formats**: Binary v2 files and base64-encoded direct-data output
 - **Comprehensive Examples**: Ready-to-use code samples
 - **Excellent Documentation**: Detailed guides and API references
 
 ### 🛡️ Security
-- **Memory Protection**: Automatic secret zeroization
+- **Memory Protection**: Transient v2 secret material is zeroized; exported private key bundles require protected storage
 - **Timing limitations**: RSA private-key operations have the unpatched [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) timing advisory; see [modernization notes](https://github.com/ThreatFlux/FluxEncrypt/blob/main/docs/MODERNIZATION.md).
 - **Secure Random Generation**: Cryptographically secure randomness
 - **Environment Integration**: Secure secret management from environment variables
@@ -58,77 +59,67 @@ A high-performance, secure encryption SDK for Rust applications, providing both 
 
 ### Installation
 
-FluxEncrypt is published on [crates.io](https://crates.io/crates/fluxencrypt). Add it to your `Cargo.toml`:
+FluxEncrypt is published on [crates.io](https://crates.io/crates/fluxencrypt). The v2 examples below target this source tree; check the published release notes before selecting a registry version with v2 support. For a workspace checkout, add:
 
 ```toml
 [dependencies]
-fluxencrypt = "0.7"
+fluxencrypt = { path = "../FluxEncrypt/fluxencrypt" }
 
 # For async support
-fluxencrypt-async = "0.7"
+fluxencrypt-async = { path = "../FluxEncrypt/fluxencrypt-async" }
 ```
 
-Install the command-line tool with `cargo install fluxencrypt-cli`.
+Build the v2 CLI from this checkout with `cargo install --path fluxencrypt-cli`.
 
 ### Basic Usage
 
 ```rust
-use fluxencrypt::{Config, HybridCipher};
-use fluxencrypt::keys::KeyPair;
+use fluxencrypt::{RecipientKeyPair, RecipientSuite, V2Cipher};
 
-// Generate a new key pair (default 4096-bit)
-let keypair = KeyPair::generate(4096)?;
+let keypair = RecipientKeyPair::generate(RecipientSuite::default())?;
 
-// Create cipher with default configuration
-let cipher = HybridCipher::new(Config::default());
+let cipher = V2Cipher::default();
 
-// Encrypt data
 let plaintext = b"Hello, FluxEncrypt!";
-let ciphertext = cipher.encrypt(&keypair.public_key(), plaintext)?;
+let ciphertext = cipher.encrypt_blob(&[keypair.public_key().clone()], plaintext)?;
 
-// Decrypt data
-let decrypted = cipher.decrypt(&keypair.private_key(), &ciphertext)?;
+let decrypted = cipher.decrypt_blob(keypair.private_key(), &ciphertext)?;
 assert_eq!(plaintext, &decrypted[..]);
 ```
 
 ### File Encryption
 
 ```rust
-use fluxencrypt::stream::FileStreamCipher;
-use std::path::Path;
+use fluxencrypt::{RecipientKeyPair, RecipientSuite, V2Cipher};
 
-let cipher = FileStreamCipher::new(config);
+let pair = RecipientKeyPair::generate(RecipientSuite::default())?;
+let cipher = V2Cipher::default();
 
-// Encrypt a file
-cipher.encrypt_file(
-    Path::new("document.pdf"),
-    Path::new("document.pdf.enc"),
-    &public_key
-)?;
+// Output is staged until the encrypted file is complete.
+cipher.encrypt_file(&[pair.public_key().clone()], "document.pdf", "document.fxe")?;
 
-// Decrypt a file
-cipher.decrypt_file(
-    Path::new("document.pdf.enc"),
-    Path::new("document_restored.pdf"),
-    &private_key
-)?;
+// Plaintext is published only after the terminal record and EOF authenticate.
+cipher.decrypt_file(pair.private_key(), "document.fxe", "document_restored.pdf")?;
 ```
 
 ### Async Operations
 
 ```rust
-use fluxencrypt_async::{AsyncHybridCipher, Config};
+use fluxencrypt::RecipientSuite;
+use fluxencrypt_async::AsyncV2Cipher;
 
-let cipher = AsyncHybridCipher::new(Config::default());
+let pair = AsyncV2Cipher::generate_keypair_async(RecipientSuite::default()).await?;
+let cipher = AsyncV2Cipher::default();
 
-// Async encryption
-let ciphertext = cipher.encrypt_async(&public_key, data).await?;
+let ciphertext = cipher.encrypt_blob_async(&[pair.public_key().clone()], b"hello").await?;
 
-// Async decryption  
-let plaintext = cipher.decrypt_async(&private_key, &ciphertext).await?;
+let plaintext = cipher.decrypt_blob_async(pair.private_key(), &ciphertext).await?;
+assert_eq!(plaintext, b"hello");
 ```
 
-### Environment-based Key Management
+### Legacy RSA Key Management
+
+The following `EnvSecretProvider`, `HybridCipher`, and `KeyPair` APIs retain the original RSA format for compatibility. V2 key bundles use `RecipientPublicKey::from_bytes` and `RecipientPrivateKey::from_bytes`; authenticate public bundles before encryption and keep private bundles in protected storage.
 
 ```rust
 use fluxencrypt::env::EnvSecretProvider;
@@ -162,10 +153,11 @@ let new_key = SymmetricCipher::generate_key();
 
 ### Unified Cryptum Interface
 
-For applications needing all encryption features in one interface:
+`Cryptum` exposes v2 methods while preserving its existing RSA method signatures:
 
 ```rust
-use fluxencrypt::{Cryptum, cryptum};
+use fluxencrypt::{Cryptum, RecipientSuite, cryptum};
+use fluxencrypt::config::CipherSuite;
 
 // Create with defaults
 let crypto = cryptum()?;
@@ -177,60 +169,73 @@ let crypto = Cryptum::builder()
     .hardware_acceleration(true)
     .build()?;
 
-// Generate keys
-let keypair = crypto.generate_keypair(4096)?;
+// New recipient keys and encryption use the v2 profile.
+let keypair = crypto.generate_recipient_keypair(RecipientSuite::default())?;
+let ciphertext = crypto.encrypt_v2(&[keypair.public_key().clone()], b"secret data")?;
+let plaintext = crypto.decrypt_v2(keypair.private_key(), &ciphertext)?;
+assert_eq!(plaintext, b"secret data");
+
+// Existing generate_keypair/encrypt/decrypt/encrypt_file methods accept RSA
+// keys and retain their legacy wire format for source compatibility.
+let rsa_keypair = crypto.generate_keypair(4096)?;
 
 // Encrypt/decrypt data
-let ciphertext = crypto.encrypt(keypair.public_key(), b"secret data")?;
-let plaintext = crypto.decrypt(keypair.private_key(), &ciphertext)?;
+let ciphertext = crypto.encrypt(rsa_keypair.public_key(), b"secret data")?;
+let plaintext = crypto.decrypt(rsa_keypair.private_key(), &ciphertext)?;
 
 // File operations with progress
-crypto.encrypt_file("input.pdf", "output.enc", keypair.public_key())?;
-crypto.decrypt_file("output.enc", "restored.pdf", keypair.private_key())?;
+crypto.encrypt_file("input.pdf", "output.enc", rsa_keypair.public_key())?;
+crypto.decrypt_file("output.enc", "restored.pdf", rsa_keypair.private_key())?;
 ```
 
 ## Command Line Interface
 
-FluxEncrypt includes a powerful CLI for file encryption operations:
+The CLI chooses v2 for new keys. Supplying an existing RSA key explicitly selects legacy encryption or decryption:
 
 ```bash
 # Install the CLI
-cargo install fluxencrypt-cli
+cargo install --path fluxencrypt-cli
 
-# Generate a new key pair (4096-bit RSA by default)
+# Generate a P-256 + ML-KEM-768 recipient key pair by default.
 fluxencrypt-cli keygen --output-dir ./keys
 
-# Generate keys in base64 format
+# Generate a P-384 + ML-KEM-1024 key or base64-encoded bundles.
+fluxencrypt-cli keygen --output-dir ./archive-keys --suite hybrid-p384-mlkem1024
 fluxencrypt-cli keygen --output-dir ./keys --base64
 
-# Encrypt a file
-fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc
+# Select the PQ-only family (ML-KEM-768 is its default).
+fluxencrypt-cli keygen --output-dir ./pq-keys --suite pq-only
+
+# Encrypt a file for one or more recipients.
+fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input document.pdf --output document.fxe
 
 # Encrypt string data directly (outputs base64 by default)
 fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --data "Hello, World!"
 
-# Encrypt with raw binary output
-fluxencrypt-cli encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc --raw
+# Files are binary v2 envelopes; direct data is base64 by default.
 
 # Decrypt a file  
-fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.pem --input document.pdf.enc --output document.pdf
+fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.fek --input document.fxe --output document.pdf
 
 # Decrypt base64 string data directly
-fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.pem --data "base64encodeddata..."
+fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.fek --data "base64encodeddata..."
 
-# Decrypt raw binary input
-fluxencrypt-cli decrypt --key ./keys/fluxencrypt_key.pem --input document.pdf.enc --raw
+# Explicit legacy RSA generation and use
+fluxencrypt-cli keygen --legacy-rsa --output-dir ./legacy-keys
+fluxencrypt-cli decrypt --key ./legacy-keys/fluxencrypt_key.pem --input old.enc --output old.data
 
-# Batch encrypt multiple files
-fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --input-dir ./documents --output-dir ./encrypted
+# Batch encrypt multiple files for the same recipient set
+fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input-dir ./documents --output-dir ./encrypted
 
 # Stream encrypt large files
-fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.enc
+fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./archive-keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.fxe
 ```
+
+V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a protected key store or restricted filesystem permissions. `verify` with a private key checks the authenticated terminal record. A stream reader may receive authenticated records before whole-stream completion and must discard them if the operation later returns an error. See [v2 wire format and threat model](docs/security/v2-encryption.md).
 
 ### Container Image
 
-The CLI is also published to the GitHub Container Registry as
+The published 0.8.5 image contains the legacy RSA CLI; the v2 changes in this source tree are not part of that image. The CLI is published to the GitHub Container Registry as
 `ghcr.io/threatflux/fluxencrypt` for `linux/amd64` and `linux/arm64`. Each
 release is tagged with its version (for example `0.8.5`); `0.8`, `0` and
 `latest` point at the newest release of their line. `main` and the short
@@ -287,7 +292,7 @@ external Docker Hub consumers remains unverified.
 
 ## Configuration
 
-FluxEncrypt provides flexible configuration options:
+`Config` retains options for the legacy RSA and symmetric APIs. The v2 cipher uses its stream chunk size and memory settings; recipient suites are chosen through `RecipientSuite`:
 
 ```rust
 use fluxencrypt::config::{Config, CipherSuite, KeyDerivation, RsaKeySize};
@@ -310,7 +315,7 @@ let config = Config::builder()
 | Option | Default | Description |
 |--------|---------|-------------|
 | `cipher_suite` | `Aes256Gcm` | Symmetric encryption algorithm |
-| `rsa_key_size` | `Rsa4096` | RSA key size for hybrid encryption |
+| `rsa_key_size` | `Rsa4096` | Legacy RSA key size |
 | `memory_limit_mb` | `256` | Memory limit for operations |
 | `hardware_acceleration` | `true` | Enable hardware crypto instructions |
 | `stream_chunk_size` | `64KB` | Chunk size for streaming operations |
@@ -318,14 +323,7 @@ let config = Config::builder()
 
 ## Performance Benchmarks
 
-FluxEncrypt is designed for high performance:
-
-- **AES-256-GCM**: 2.5+ GB/s throughput on modern hardware
-- **RSA-4096**: 500+ operations/sec for key operations (enhanced security)
-- **Hybrid Mode**: Optimal balance of security and speed
-- **Stream Processing**: Constant memory usage regardless of file size
-
-Run benchmarks:
+The repository benchmark compares 1 MiB v2 hybrid stream encryption and decryption with the current RSA path and reports envelope sizes. Results depend on host hardware and must be measured before making throughput claims. Run it with:
 
 ```bash
 cd fluxencrypt && cargo bench
@@ -334,19 +332,19 @@ cd fluxencrypt && cargo bench
 ## Security Considerations
 
 ### Cryptographic Standards
-- Uses only well-established, peer-reviewed algorithms
-- Implements current NIST recommendations
-- Regular security audits and updates
+- Uses NIST ML-KEM parameter sets, P-256/P-384, HPKE, and AES-256-GCM in a fixed suite registry
+- The hybrid HPKE KEMs follow an IETF draft whose wire assignments may still change
+- The v2 HPKE provider and full envelope require independent side-channel and protocol review before production security claims
 
 ### Memory Safety
-- Automatic zeroization of sensitive data
-- Protected memory allocation for keys
+- Transient v2 keys and data-encryption material are zeroized where held in application buffers
+- Exported private key bundles remain unencrypted and require protected storage
 - Secure random number generation
 
 ### Side-channel Resistance
-- AES-GCM uses the `ring` backend; this does not remove the RSA limitation below.
+- V2's hybrid combiner is supplied by the pinned HPKE provider; published vectors and roundtrip tests do not replace an independent review.
 - RSA private-key timing risk remains; avoid remotely observable decryption endpoints until upstream supplies a patched stable release.
-- Secure coding practices throughout
+- An authenticated v2 segment does not by itself prove writer identity or prevent whole-segment deletion/replay; use a signed manifest or authenticated writer and trusted sequence state.
 
 ## Project Structure
 
@@ -363,12 +361,13 @@ fluxencrypt/
 
 ## Examples
 
-The `fluxencrypt/examples/` directory contains comprehensive examples:
+The `fluxencrypt/examples/` directory contains:
 
-- `basic_encryption.rs` - Simple encrypt/decrypt operations with hybrid encryption
-- `file_encryption.rs` - File-based encryption with streaming and progress tracking
-- `key_management.rs` - Key generation, storage, and base64 handling
-- `environment_config.rs` - Environment-based configuration and secret loading
+- `basic_encryption.rs` - V2 hybrid blob encryption and decryption
+- `file_encryption.rs` - V2 file encryption with authenticated completion
+- `key_management.rs` - V2 typed key generation, export, and import
+- `legacy_rsa.rs` - Explicit legacy RSA compatibility
+- `environment_config.rs` - Environment-based legacy configuration without printing secrets
 
 Run an example:
 
@@ -377,7 +376,7 @@ cargo run --example basic_encryption
 cargo run --example file_encryption
 ```
 
-**Security Note**: Examples may use smaller key sizes for faster execution. Production deployments should always use 4096-bit RSA keys (the library default).
+The v2 envelope specification and log provenance contract are in [v2 encryption](docs/security/v2-encryption.md).
 
 ## Contributing
 

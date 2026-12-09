@@ -5,7 +5,7 @@
 //!
 //! ## Features
 //!
-//! - **Async Encryption/Decryption**: Non-blocking hybrid encryption operations
+//! - **Async Encryption/Decryption**: V2 recipient encryption on blocking workers
 //! - **Streaming Support**: Process large files asynchronously without blocking
 //! - **Concurrent Processing**: Handle multiple operations simultaneously
 //! - **Tokio Integration**: Full compatibility with the Tokio async runtime
@@ -13,28 +13,30 @@
 //! ## Quick Start
 //!
 //! ```rust,no_run
-//! use fluxencrypt_async::{AsyncHybridCipher, Config};
-//! use fluxencrypt::keys::KeyPair;
+//! use fluxencrypt_async::AsyncV2Cipher;
+//! use fluxencrypt::v2::RecipientSuite;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Generate a new key pair
-//!     let keypair = KeyPair::generate(2048)?;
+//!     // Generate the default P-256 + ML-KEM-768 recipient key pair
+//!     let keypair = AsyncV2Cipher::generate_keypair_async(RecipientSuite::default()).await?;
 //!
 //!     // Create async cipher
-//!     let cipher = AsyncHybridCipher::new(Config::default());
+//!     let cipher = AsyncV2Cipher::default();
 //!
 //!     // Encrypt data asynchronously
 //!     let plaintext = b"Hello, async FluxEncrypt!";
-//!     let ciphertext = cipher.encrypt_async(&keypair.public_key(), plaintext).await?;
+//!     let ciphertext = cipher.encrypt_blob_async(&[keypair.public_key().clone()], plaintext).await?;
 //!
 //!     // Decrypt data asynchronously
-//!     let decrypted = cipher.decrypt_async(&keypair.private_key(), &ciphertext).await?;
+//!     let decrypted = cipher.decrypt_blob_async(keypair.private_key(), &ciphertext).await?;
 //!     assert_eq!(plaintext, &decrypted[..]);
 //!
 //!     Ok(())
 //! }
 //! ```
+//!
+//! [`AsyncHybridCipher`] remains available for explicit legacy RSA operations.
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -44,9 +46,11 @@
 
 pub mod futures;
 pub mod tokio;
+pub mod v2;
 
 // Re-export commonly used types
 pub use crate::tokio::AsyncHybridCipher;
+pub use crate::v2::AsyncV2Cipher;
 pub use fluxencrypt::Config;
 
 /// Current version of the FluxEncrypt Async library

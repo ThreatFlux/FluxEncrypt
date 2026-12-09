@@ -5,6 +5,7 @@ use clap::Args;
 use colored::*;
 use fluxencrypt::{cryptum, keys::parsing::KeyParser};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
@@ -28,6 +29,12 @@ pub struct VerifyCommand {
 }
 
 pub fn execute(cmd: VerifyCommand) -> CommandResult {
+    let mut file = fs::File::open(&cmd.file)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic == fluxencrypt::v2::ENVELOPE_MAGIC {
+        return verify_v2(cmd);
+    }
     println!("{} Starting file verification...", "🔍".blue().bold());
 
     let start_time = Instant::now();
@@ -47,6 +54,29 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
         "{} Verification completed successfully!",
         "🎉".green().bold()
     );
+    Ok(())
+}
+
+fn verify_v2(cmd: VerifyCommand) -> CommandResult {
+    if cmd.structure_only {
+        let file = fs::File::open(&cmd.file)?;
+        let mut prefix = Vec::new();
+        file.take(1024 * 1024).read_to_end(&mut prefix)?;
+        fluxencrypt::V2Header::inspect(&prefix)?;
+        println!("V2 header structure is valid; content authentication was not checked");
+        return Ok(());
+    }
+    let path = cmd.key.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("A v2 private key is required for complete authentication")
+    })?;
+    let key = crate::commands::v2::private_key(Some(path))?
+        .ok_or_else(|| anyhow::anyhow!("Expected a v2 private key bundle"))?;
+    let bytes = fluxencrypt::V2Cipher::default().decrypt_stream(
+        &key,
+        fs::File::open(&cmd.file)?,
+        std::io::sink(),
+    )?;
+    println!("Authenticated complete v2 file: {bytes} plaintext bytes");
     Ok(())
 }
 

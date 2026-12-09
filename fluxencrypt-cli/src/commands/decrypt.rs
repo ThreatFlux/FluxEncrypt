@@ -4,7 +4,7 @@ use crate::commands::CommandResult;
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{Cryptum, cryptum};
+use fluxencrypt::{Cryptum, RecipientPrivateKey, V2Cipher, cryptum};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -124,6 +124,7 @@ fn decrypt_data(
     private_key: &fluxencrypt::keys::PrivateKey,
     encrypted_data: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
+    crate::commands::v2::reject_v2_bytes(encrypted_data)?;
     cryptum
         .decrypt(private_key, encrypted_data)
         .map_err(|e| anyhow::anyhow!("Decryption failed: {}", e))
@@ -163,8 +164,21 @@ fn write_output(data: &[u8], output: &Option<String>, source_description: &str) 
 pub fn execute(cmd: DecryptCommand) -> CommandResult {
     validate_arguments(&cmd)?;
 
+    if let Some(key) = crate::commands::v2::private_key(cmd.key.as_deref())? {
+        if cmd.password.is_some() {
+            return Err(anyhow::anyhow!(
+                "Password protection is not used by this v2 key bundle"
+            ));
+        }
+        return execute_v2(cmd, key);
+    }
+
     let private_key = load_private_key(&cmd)?;
     let cryptum = create_cryptum_instance()?;
+
+    if let InputSource::File(path) = determine_input_source(&cmd) {
+        crate::commands::v2::reject_v2_file(Path::new(&path))?;
+    }
 
     match determine_input_source(&cmd) {
         InputSource::File(file_path) => handle_file_input(&cryptum, &file_path, &cmd, &private_key),
@@ -173,6 +187,45 @@ pub fn execute(cmd: DecryptCommand) -> CommandResult {
         }
         InputSource::Stdin => handle_stdin_input(&cryptum, &cmd.output, &private_key),
     }
+}
+
+fn execute_v2(cmd: DecryptCommand, key: RecipientPrivateKey) -> CommandResult {
+    let cipher = V2Cipher::default();
+    match determine_input_source(&cmd) {
+        InputSource::File(path) => {
+            let mut file = fs::File::open(&path)?;
+            let mut magic = [0u8; 4];
+            file.read_exact(&mut magic)?;
+            if &magic == fluxencrypt::v2::ENVELOPE_MAGIC {
+                if let Some(output) = &cmd.output {
+                    crate::commands::v2::decrypt_file(&cipher, &key, &path, output)?;
+                    println!("Authenticated and decrypted {path} to {output}");
+                } else {
+                    // Stdout is a streaming sink: verified records may precede a later error.
+                    cipher.decrypt_stream(&key, fs::File::open(path)?, io::stdout().lock())?;
+                }
+            } else if cmd.raw {
+                return Err(anyhow::anyhow!("Invalid v2 envelope magic"));
+            } else {
+                let encoded = fs::read_to_string(path)?;
+                let ciphertext = decode_base64_data(&encoded)?;
+                let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
+                write_output(&plaintext, &cmd.output, "v2 data")?;
+            }
+        }
+        InputSource::DirectData(data) => {
+            let ciphertext = decode_base64_data(&data)?;
+            let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
+            write_output(&plaintext, &cmd.output, "v2 data")?;
+        }
+        InputSource::Stdin => {
+            let encoded = read_from_stdin()?;
+            let ciphertext = decode_base64_data(&encoded)?;
+            let plaintext = cipher.decrypt_blob(&key, &ciphertext)?;
+            write_output(&plaintext, &cmd.output, "v2 stdin data")?;
+        }
+    }
+    Ok(())
 }
 
 fn decrypt_file(

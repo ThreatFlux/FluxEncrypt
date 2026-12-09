@@ -4,13 +4,16 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fluxencrypt::encryption::aes_gcm::{AesGcmCipher, AesKey};
 use fluxencrypt::keys::KeyPair;
-use fluxencrypt::stream::FileStreamCipher;
+use fluxencrypt::stream::{FileStreamCipher, StreamCipher};
+use fluxencrypt::v2::{RecipientKeyPair, RecipientSuite, V2Cipher};
 use fluxencrypt::{
     Config, Cryptum, HybridCipher,
     config::{CipherSuite, RsaKeySize},
 };
 use std::fs;
 use std::hint::black_box;
+use std::io::Cursor;
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn bench_key_generation(c: &mut Criterion) {
@@ -550,6 +553,95 @@ fn bench_edge_cases(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare the complete legacy and v2 stream paths at the same plaintext size.
+/// The legacy path wraps a fresh AES key for each chunk; v2 wraps once per file.
+fn bench_stream_profiles(c: &mut Criterion) {
+    let plaintext = vec![0x5au8; 1024 * 1024];
+    let rsa = KeyPair::generate(4096).expect("legacy RSA-4096 key");
+    let v2_key = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768)
+        .expect("default v2 recipient key");
+    let legacy = StreamCipher::default();
+    let v2 = V2Cipher::default();
+
+    let mut legacy_ciphertext = Vec::new();
+    legacy
+        .encrypt_stream(
+            rsa.public_key(),
+            Cursor::new(&plaintext),
+            &mut legacy_ciphertext,
+            None,
+        )
+        .expect("pre-encrypt legacy stream");
+    let mut v2_ciphertext = Vec::new();
+    v2.encrypt_stream(
+        &[v2_key.public_key().clone()],
+        Cursor::new(&plaintext),
+        &mut v2_ciphertext,
+    )
+    .expect("pre-encrypt v2 stream");
+
+    let mut group = c.benchmark_group("stream_1mib_v1_vs_v2");
+    group.throughput(Throughput::Bytes(plaintext.len() as u64));
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(8));
+
+    group.bench_function("rsa4096_v1_encrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = legacy
+                .encrypt_stream(
+                    rsa.public_key(),
+                    Cursor::new(black_box(&plaintext)),
+                    &mut output,
+                    None,
+                )
+                .expect("legacy encryption");
+            black_box((count, output));
+        });
+    });
+    group.bench_function("hybrid_p256_mlkem768_v2_encrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = v2
+                .encrypt_stream(
+                    &[v2_key.public_key().clone()],
+                    Cursor::new(black_box(&plaintext)),
+                    &mut output,
+                )
+                .expect("v2 encryption");
+            black_box((count, output));
+        });
+    });
+    group.bench_function("rsa4096_v1_decrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = legacy
+                .decrypt_stream(
+                    rsa.private_key(),
+                    Cursor::new(black_box(&legacy_ciphertext)),
+                    &mut output,
+                    None,
+                )
+                .expect("legacy decryption");
+            black_box((count, output));
+        });
+    });
+    group.bench_function("hybrid_p256_mlkem768_v2_decrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = v2
+                .decrypt_stream(
+                    v2_key.private_key(),
+                    Cursor::new(black_box(&v2_ciphertext)),
+                    &mut output,
+                )
+                .expect("v2 decryption");
+            black_box((count, output));
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_key_generation,
@@ -564,6 +656,7 @@ criterion_group!(
     bench_concurrent_operations,
     bench_memory_patterns,
     bench_configuration_overhead,
-    bench_edge_cases
+    bench_edge_cases,
+    bench_stream_profiles
 );
 criterion_main!(benches);

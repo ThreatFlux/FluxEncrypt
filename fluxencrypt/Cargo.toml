@@ -20,6 +20,13 @@ aws-lc-rs = { workspace = true }
 rsa = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
+hpke = { workspace = true }
+ml-kem = { workspace = true }
+hybrid-array = { workspace = true }
+rand_core = { workspace = true }
+shake = { workspace = true }
+subtle = { workspace = true }
+tempfile = { workspace = true }
 
 # Encoding and serialization
 base64 = { workspace = true }
@@ -45,7 +52,6 @@ hex = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 hex = { workspace = true }
-tempfile = { workspace = true }
 env_logger = { workspace = true }
 
 [features]
@@ -53,22 +59,6 @@ default = ["serde", "parallel"]
 serde = ["dep:serde", "dep:serde_json"]
 parallel = ["dep:rayon"]
 std = []
-
-[[example]]
-name = "basic_encryption"
-required-features = ["serde"]
-
-[[example]]
-name = "file_encryption"
-required-features = ["serde"]
-
-[[example]]
-name = "key_management"
-required-features = ["serde"]
-
-[[example]]
-name = "environment_config"
-required-features = ["serde"]
 
 [[bench]]
 name = "encryption_benchmarks"

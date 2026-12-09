@@ -1,0 +1,124 @@
+//! Shared v2 CLI dispatch and typed key loading.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use fluxencrypt::{RecipientPrivateKey, RecipientPublicKey, V2Cipher};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use zeroize::Zeroizing;
+
+const KEY_MAGIC: &[u8; 4] = fluxencrypt::v2::KEY_BUNDLE_MAGIC;
+
+/// Reject an envelope that cannot be opened by an explicitly selected RSA key.
+pub fn reject_v2_bytes(bytes: &[u8]) -> anyhow::Result<()> {
+    if bytes.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
+        anyhow::bail!("V2 envelope requires a matching v2 private recipient key");
+    }
+    Ok(())
+}
+
+/// Check a file prefix without loading a potentially large ciphertext into memory.
+pub fn reject_v2_file(path: &Path) -> anyhow::Result<()> {
+    let mut prefix = [0u8; 4];
+    let mut file = fs::File::open(path)?;
+    match file.read_exact(&mut prefix) {
+        Ok(()) => reject_v2_bytes(&prefix),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn key_data(path: Option<&str>, variable: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let value = match path {
+        Some(path) => return Ok(Some(fs::read(path)?)),
+        None => match std::env::var(variable) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        },
+    };
+    if Path::new(&value).is_file() {
+        Ok(Some(fs::read(value)?))
+    } else {
+        Ok(Some(value.into_bytes()))
+    }
+}
+
+fn decoded_v2_bundle(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.starts_with(KEY_MAGIC) {
+        return Some(bytes.to_vec());
+    }
+    let encoded = std::str::from_utf8(bytes).ok()?.trim();
+    let decoded = STANDARD.decode(encoded).ok()?;
+    decoded.starts_with(KEY_MAGIC).then_some(decoded)
+}
+
+/// Load a typed v2 public key when the supplied key is a v2 bundle.
+pub fn public_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPublicKey>> {
+    let Some(bytes) = key_data(path, "FLUXENCRYPT_PUBLIC_KEY")? else {
+        return Ok(None);
+    };
+    let Some(bundle) = decoded_v2_bundle(&bytes) else {
+        return Ok(None);
+    };
+    Ok(Some(RecipientPublicKey::from_bytes(&bundle)?))
+}
+
+/// Load a typed v2 private key when the supplied key is a v2 bundle.
+pub fn private_key(path: Option<&str>) -> anyhow::Result<Option<RecipientPrivateKey>> {
+    let Some(bytes) = key_data(path, "FLUXENCRYPT_PRIVATE_KEY")? else {
+        return Ok(None);
+    };
+    let bytes = Zeroizing::new(bytes);
+    if bytes.starts_with(KEY_MAGIC) {
+        return Ok(Some(RecipientPrivateKey::from_bytes(&bytes)?));
+    }
+    let encoded = match std::str::from_utf8(&bytes) {
+        Ok(value) => value.trim(),
+        Err(_) => return Ok(None),
+    };
+    let decoded = match STANDARD.decode(encoded) {
+        Ok(value) => Zeroizing::new(value),
+        Err(_) => return Ok(None),
+    };
+    if !decoded.starts_with(KEY_MAGIC) {
+        return Ok(None);
+    }
+    Ok(Some(RecipientPrivateKey::from_bytes(&decoded)?))
+}
+
+/// Encrypt an entire file as one authenticated v2 segment.
+pub fn encrypt_file(
+    cipher: &V2Cipher,
+    public_keys: &[RecipientPublicKey],
+    input: &str,
+    output: &str,
+) -> anyhow::Result<u64> {
+    Ok(cipher.encrypt_file(public_keys, Path::new(input), Path::new(output))?)
+}
+
+/// Publish a decrypted file only after the v2 terminal record authenticates.
+pub fn decrypt_file(
+    cipher: &V2Cipher,
+    private_key: &RecipientPrivateKey,
+    input: &str,
+    output: &str,
+) -> anyhow::Result<u64> {
+    Ok(cipher.decrypt_file(private_key, Path::new(input), Path::new(output))?)
+}
+
+/// Parse a user-facing fixed suite name without allowing arbitrary pairings.
+pub fn parse_suite(input: &str) -> Result<fluxencrypt::RecipientSuite, String> {
+    use fluxencrypt::RecipientSuite;
+    match input.to_ascii_lowercase().as_str() {
+        "hybrid-p256-mlkem768" | "p256+mlkem768" => Ok(RecipientSuite::HybridP256MlKem768),
+        "hybrid-p384-mlkem1024" | "p384+mlkem1024" => Ok(RecipientSuite::HybridP384MlKem1024),
+        "p256" => Ok(RecipientSuite::P256),
+        "p384" => Ok(RecipientSuite::P384),
+        "mlkem512" => Ok(RecipientSuite::MlKem512),
+        "mlkem768" => Ok(RecipientSuite::MlKem768),
+        "pq-only" => Ok(RecipientSuite::pq_only_default()),
+        "mlkem1024" => Ok(RecipientSuite::MlKem1024),
+        _ => Err(format!("Unknown recipient suite: {input}")),
+    }
+}
