@@ -95,6 +95,119 @@ fn every_selectable_profile_encrypts_and_decrypts_a_blob_and_stream() {
 }
 
 #[test]
+fn v2_encrypt_stream_rejects_record_buffer_budget_before_output() {
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    // 700 KiB reproduces the finding; 512 KiB fits twice only without the tag.
+    for chunk_size in [700 * 1024, 512 * 1024] {
+        let config = Config::builder()
+            .memory_limit_mb(1)
+            .stream_chunk_size(chunk_size)
+            .build()
+            .expect("legacy Config validation still accepts one chunk within 1 MiB");
+        let cipher = V2Cipher::new(config);
+        let mut output = Vec::new();
+        let result = cipher.encrypt_stream(
+            &[pair.public_key().clone()],
+            Cursor::new(b"record budget"),
+            &mut output,
+        );
+
+        assert!(
+            result.is_err(),
+            "two {chunk_size}-byte buffers plus a 16-byte tag exceed 1 MiB"
+        );
+        assert!(
+            output.is_empty(),
+            "budget rejection must precede the header"
+        );
+    }
+}
+
+#[test]
+fn v2_decrypt_stream_rejects_advertised_record_buffer_budget_before_output() {
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    // The decryptor's local chunk fits; admission must use the wire chunk size.
+    let decryptor = V2Cipher::new(Config::builder().memory_limit_mb(1).build().unwrap());
+    let plaintext = b"record budget";
+    for chunk_size in [700 * 1024, 512 * 1024] {
+        let encryptor = V2Cipher::new(
+            Config::builder()
+                .memory_limit_mb(2)
+                .stream_chunk_size(chunk_size)
+                .build()
+                .unwrap(),
+        );
+        let mut encoded = Vec::new();
+        encryptor
+            .encrypt_stream(
+                &[pair.public_key().clone()],
+                Cursor::new(plaintext),
+                &mut encoded,
+            )
+            .unwrap();
+        assert_eq!(
+            V2Header::inspect(&encoded).unwrap().chunk_size as usize,
+            chunk_size
+        );
+        assert_eq!(
+            decrypt_stream(&encryptor, &pair, &encoded).unwrap(),
+            plaintext,
+            "the envelope is valid with a sufficient budget"
+        );
+
+        let mut output = Vec::new();
+        let result =
+            decryptor.decrypt_stream(pair.private_key(), Cursor::new(&encoded), &mut output);
+        assert!(
+            result.is_err(),
+            "advertised chunk {chunk_size} exceeds the 1 MiB record-buffer budget"
+        );
+        assert!(output.is_empty(), "budget rejection must precede plaintext");
+    }
+}
+
+#[test]
+fn v2_streams_roundtrip_when_record_buffers_and_tag_fit_memory_budget() {
+    // Two buffers plus the 16-byte tag exactly fill the 1 MiB budget.
+    let chunk_size = (1024 * 1024 - 16) / 2;
+    let cipher = V2Cipher::new(
+        Config::builder()
+            .memory_limit_mb(1)
+            .stream_chunk_size(chunk_size)
+            .build()
+            .unwrap(),
+    );
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let plaintext = vec![0xa5u8; chunk_size + 1];
+    let mut encoded = Vec::new();
+    assert_eq!(
+        cipher
+            .encrypt_stream(
+                &[pair.public_key().clone()],
+                Cursor::new(&plaintext),
+                &mut encoded,
+            )
+            .unwrap(),
+        plaintext.len() as u64
+    );
+    assert_eq!(
+        V2Header::inspect(&encoded).unwrap().chunk_size as usize,
+        chunk_size
+    );
+    let records = frames(&encoded);
+    assert_eq!(records[0].plain_len, chunk_size);
+    assert_eq!(records[1].plain_len, 1);
+    let mut output = Vec::new();
+    assert_eq!(
+        cipher
+            .decrypt_stream(pair.private_key(), Cursor::new(&encoded), &mut output)
+            .unwrap(),
+        plaintext.len() as u64
+    );
+    assert_eq!(output, plaintext);
+}
+
+#[test]
 fn one_segment_wraps_once_for_each_recipient_and_canonicalizes_order() {
     let a = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768).unwrap();
     let b = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768).unwrap();

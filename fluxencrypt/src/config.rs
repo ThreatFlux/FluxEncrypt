@@ -90,7 +90,8 @@ pub struct Config {
     pub rsa_key_size: RsaKeySize,
     /// Compression algorithm
     pub compression: Compression,
-    /// Memory limit for operations in MB
+    /// Memory setting in MiB; see [`crate::v2::V2Cipher`] for the scoped v2
+    /// record-buffer budget contract. This is not a total-process RSS bound.
     pub memory_limit_mb: usize,
     /// Enable hardware acceleration if available
     pub hardware_acceleration: bool,
@@ -213,7 +214,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the memory limit in MB
+    /// Set the memory setting in MiB, with the scoped v2 record-buffer budget
+    /// contract described by [`crate::v2::V2Cipher`]. This is not a process RSS bound.
     pub fn memory_limit_mb(mut self, memory_limit_mb: usize) -> Self {
         self.config.memory_limit_mb = memory_limit_mb;
         self

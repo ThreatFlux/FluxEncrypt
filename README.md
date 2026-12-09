@@ -301,7 +301,19 @@ external Docker Hub consumers remains unverified.
 
 ## Configuration
 
-`Config` retains options for the legacy RSA and symmetric APIs. The v2 cipher uses its stream chunk size and memory settings; recipient suites are chosen through `RecipientSuite`:
+`Config` retains options for the legacy RSA and symmetric APIs. The v2 cipher
+uses `stream_chunk_size`; its `memory_limit_mb` contract is a scoped payload
+record-buffer budget in MiB (1,048,576 bytes). It conservatively reserves two
+chunk-sized buffers plus a 16-byte GCM tag:
+`2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`. Encryption uses the
+configured chunk size; decryption uses the envelope's advertised chunk size,
+even when actual records are smaller. The contract requires rejection before
+encryption writes a header or decryption writes plaintext when that reservation
+exceeds the budget. It is not a total-process RSS bound and excludes caller-owned
+buffers, HPKE/provider allocations, and bounded header structures.
+
+Legacy `Config::validate` remains unchanged and does not establish the v2
+reservation by itself. Recipient suites are chosen through `RecipientSuite`:
 
 ```rust
 use fluxencrypt::config::{Config, CipherSuite, KeyDerivation, RsaKeySize};
@@ -325,7 +337,7 @@ let config = Config::builder()
 |--------|---------|-------------|
 | `cipher_suite` | `Aes256Gcm` | Symmetric encryption algorithm |
 | `rsa_key_size` | `Rsa4096` | Legacy RSA key size |
-| `memory_limit_mb` | `256` | Memory limit for operations |
+| `memory_limit_mb` | `256` | Scoped v2 payload record-buffer budget in MiB (see above) |
 | `hardware_acceleration` | `true` | Enable hardware crypto instructions |
 | `stream_chunk_size` | `64KB` | Chunk size for streaming operations |
 | `secure_memory` | `true` | Enable automatic secret zeroization |

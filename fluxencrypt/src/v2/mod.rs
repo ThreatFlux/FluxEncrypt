@@ -103,6 +103,16 @@ struct ParsedHeader {
 }
 
 /// V2 encryption over one independently keyed bounded segment.
+///
+/// The `Config::memory_limit_mb` contract budgets payload record working buffers
+/// in MiB (1,048,576 bytes): conservatively reserve two chunk-sized buffers plus
+/// one 16-byte GCM tag, so `2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`.
+/// Encryption uses the configured chunk size; decryption uses the envelope's
+/// advertised chunk size, even if its actual records are smaller. An over-budget
+/// chunk must be rejected before encryption emits a header or decryption emits
+/// plaintext. This is not a total-process RSS bound: caller-owned buffers,
+/// HPKE/provider allocations, and bounded header structures are excluded.
+///
 #[derive(Debug, Clone)]
 pub struct V2Cipher {
     config: Config,
@@ -115,7 +125,8 @@ impl Default for V2Cipher {
 }
 
 impl V2Cipher {
-    /// Construct a v2 cipher using the repository's stream-size configuration.
+    /// Construct a v2 cipher using the stream chunk size and scoped record-buffer
+    /// budget in `config`. See [`Self`] for the budget contract.
     pub fn new(config: Config) -> Self {
         Self { config }
     }
@@ -155,8 +166,31 @@ impl V2Cipher {
         Ok(output.into_inner())
     }
 
+    fn ensure_record_buffer_budget(&self, chunk_size: usize) -> Result<()> {
+        const MIB: usize = 1024 * 1024;
+        let budget = self
+            .config
+            .memory_limit_mb
+            .checked_mul(MIB)
+            .ok_or_else(|| FluxError::config("V2 record-buffer budget overflows"))?;
+        let required = chunk_size
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(RECORD_TAG_BYTES))
+            .ok_or_else(|| FluxError::config("V2 record-buffer reservation overflows"))?;
+        if required > budget {
+            return Err(FluxError::config(
+                "V2 record buffers exceed configured memory limit",
+            ));
+        }
+        Ok(())
+    }
+
     /// Encrypt one bounded stream segment. A new invocation always uses a new
     /// random DEK and file ID, including after process restart.
+    ///
+    /// The record-buffer budget contract uses `config.stream_chunk_size` and
+    /// requires rejection before any output if two chunks plus a 16-byte tag
+    /// exceed the budget.
     pub fn encrypt_stream<R: Read, W: Write>(
         &self,
         recipients: &[RecipientPublicKey],
@@ -167,6 +201,7 @@ impl V2Cipher {
         if chunk_size == 0 || chunk_size > MAX_RECORD_BYTES {
             return Err(FluxError::config("V2 chunk size must be 1..=1 MiB"));
         }
+        self.ensure_record_buffer_budget(chunk_size)?;
         let mut file_id = [0u8; 16];
         getrandom::fill(&mut file_id)
             .map_err(|_| FluxError::crypto("Secure segment ID generation failed"))?;
@@ -222,6 +257,10 @@ impl V2Cipher {
 
     /// Decrypt a v2 stream. Each emitted data record is authenticated, while
     /// complete-stream authentication is established only on successful return.
+    ///
+    /// The record-buffer budget contract uses the envelope's advertised chunk
+    /// size, not the locally configured chunk size, and requires rejection before
+    /// any plaintext output if two chunks plus a 16-byte tag exceed the budget.
     pub fn decrypt_stream<R: Read, W: Write>(
         &self,
         private: &RecipientPrivateKey,
@@ -230,6 +269,7 @@ impl V2Cipher {
     ) -> Result<u64> {
         let encoded_header = read_header(&mut input)?;
         let header = parse_header(&encoded_header)?;
+        self.ensure_record_buffer_budget(header.metadata.chunk_size as usize)?;
         if header.metadata.suite != private.suite() {
             return Err(FluxError::key("V2 recipient suite mismatch"));
         }

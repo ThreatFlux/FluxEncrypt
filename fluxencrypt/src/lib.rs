@@ -62,6 +62,8 @@ pub mod v2;
 pub use config::Config;
 pub use encryption::HybridCipher;
 pub use error::{FluxError, Result};
+// Internal CLI infrastructure; not part of the documented public API.
+#[doc(hidden)]
 pub use secure_temp::secure_tempfile_in;
 pub use symmetric::SymmetricCipher;
 pub use v2::{

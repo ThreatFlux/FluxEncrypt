@@ -122,6 +122,27 @@ record, totals, and EOF have passed. File encryption also stages its output.
 The blob API is limited to 512 KiB plaintext; streams and files use bounded
 records.
 
+## Payload record-buffer budget
+
+The v2 `Config::memory_limit_mb` contract bounds payload record working buffers
+in MiB (1,048,576 bytes). It conservatively reserves two chunk-sized buffers plus
+one 16-byte GCM tag, requiring
+`2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`. Encryption uses
+`Config::stream_chunk_size` and must reject an over-budget reservation before
+writing any output, including the header. Decryption uses the envelope's
+advertised `chunk_size`, independently of the decryptor's configured chunk size
+or actual record lengths, and must reject an over-budget reservation before
+writing plaintext. With a 1 MiB budget, 700 KiB and 512 KiB chunks are too large;
+524,280-byte chunks exactly fit the reservation.
+
+This is not a total-process RSS bound. Caller-owned input/output buffers,
+HPKE/provider allocations, and bounded header structures are excluded. The
+reservation is conservative even when an implementation reuses record storage.
+It does not change the wire format or its existing chunk-size and header bounds.
+
+Legacy `Config::validate` is unchanged; accepting a chunk no larger than the
+memory setting does not establish the two-buffer-plus-tag v2 reservation.
+
 ## Authenticated log integration contract
 
 An application that records a sequence of encrypted segments needs a signed
