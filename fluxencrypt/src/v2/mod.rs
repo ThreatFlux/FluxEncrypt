@@ -104,14 +104,15 @@ struct ParsedHeader {
 
 /// V2 encryption over one independently keyed bounded segment.
 ///
-/// The `Config::memory_limit_mb` contract budgets payload record working buffers
-/// in MiB (1,048,576 bytes): conservatively reserve two chunk-sized buffers plus
-/// one 16-byte GCM tag, so `2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`.
+/// The `Config::memory_limit_mb` contract budgets requested payload
+/// record buffer capacities in MiB (1,048,576 bytes): conservatively reserve
+/// two chunk-sized buffers plus one 16-byte GCM tag, so `2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`.
 /// Encryption uses the configured chunk size; decryption uses the envelope's
 /// advertised chunk size, even if its actual records are smaller. An over-budget
 /// chunk must be rejected before encryption emits a header or decryption emits
-/// plaintext. This is not a total-process RSS bound: caller-owned buffers,
-/// HPKE/provider allocations, and bounded header structures are excluded.
+/// plaintext. It does not bound actual allocator overhead or total-process RSS:
+/// caller-owned buffers, HPKE/provider allocations, and bounded header
+/// structures are excluded.
 ///
 #[derive(Debug, Clone)]
 pub struct V2Cipher {
@@ -848,6 +849,18 @@ fn record_aad(
     aad
 }
 
+fn record_ciphertext_buffer(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let capacity = plaintext
+        .len()
+        .checked_add(RECORD_TAG_BYTES)
+        .ok_or_else(|| FluxError::invalid_input("V2 record too large"))?;
+    // Reserve room for the tag before copying plaintext so sealing cannot grow
+    // the vector while the separate input chunk is still live.
+    let mut ciphertext = Zeroizing::new(Vec::with_capacity(capacity));
+    ciphertext.extend_from_slice(plaintext);
+    Ok(ciphertext)
+}
+
 fn write_record<W: Write>(
     key: &LessSafeKey,
     output: &mut W,
@@ -859,7 +872,7 @@ fn write_record<W: Write>(
 ) -> Result<()> {
     let len = u32::try_from(plaintext.len())
         .map_err(|_| FluxError::invalid_input("V2 record too large"))?;
-    let mut ciphertext = Zeroizing::new(plaintext.to_vec());
+    let mut ciphertext = record_ciphertext_buffer(plaintext)?;
     key.seal_in_place_append_tag(
         record_nonce(file_id, index),
         Aad::from(record_aad(file_id, header_hash, record_type, index, len)),
@@ -900,6 +913,40 @@ fn open_record<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod record_budget_regressions {
+        use super::*;
+
+        #[test]
+        fn exact_boundary_record_seal_uses_reserved_capacity() {
+            let chunk_size = ((1024 * 1024) - RECORD_TAG_BYTES) / 2;
+            let plaintext = vec![0xa5; chunk_size];
+            assert_eq!(plaintext.len() * 2 + RECORD_TAG_BYTES, 1024 * 1024);
+            let mut ciphertext = record_ciphertext_buffer(&plaintext).unwrap();
+            let capacity_before_seal = ciphertext.capacity();
+            assert!(capacity_before_seal >= chunk_size + RECORD_TAG_BYTES);
+
+            let key = body_key(&[0u8; 32]).unwrap();
+            key.seal_in_place_append_tag(
+                record_nonce(&[0u8; 16], 0),
+                Aad::from(record_aad(
+                    &[0u8; 16],
+                    &[0u8; 32],
+                    DATA_RECORD,
+                    0,
+                    chunk_size as u32,
+                )),
+                &mut *ciphertext,
+            )
+            .unwrap();
+            assert_eq!(ciphertext.len(), chunk_size + RECORD_TAG_BYTES);
+            assert_eq!(
+                ciphertext.capacity(),
+                capacity_before_seal,
+                "sealing must not reallocate while the input chunk remains live"
+            );
+        }
+    }
 
     mod staging_regressions {
         use super::*;

@@ -302,15 +302,17 @@ external Docker Hub consumers remains unverified.
 ## Configuration
 
 `Config` retains options for the legacy RSA and symmetric APIs. The v2 cipher
-uses `stream_chunk_size`; its `memory_limit_mb` contract is a scoped payload
-record-buffer budget in MiB (1,048,576 bytes). It conservatively reserves two
-chunk-sized buffers plus a 16-byte GCM tag:
+uses `stream_chunk_size`; its `memory_limit_mb` contract is a scoped budget
+for requested payload record-buffer capacities
+in MiB (1,048,576 bytes). It conservatively reserves two chunk-sized
+buffers plus a 16-byte GCM tag:
 `2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`. Encryption uses the
 configured chunk size; decryption uses the envelope's advertised chunk size,
 even when actual records are smaller. The contract requires rejection before
 encryption writes a header or decryption writes plaintext when that reservation
-exceeds the budget. It is not a total-process RSS bound and excludes caller-owned
-buffers, HPKE/provider allocations, and bounded header structures.
+exceeds the budget. It does not bound actual allocator overhead or
+total-process RSS and excludes caller-owned buffers, HPKE/provider allocations,
+and bounded header structures.
 
 Legacy `Config::validate` remains unchanged and does not establish the v2
 reservation by itself. Recipient suites are chosen through `RecipientSuite`:

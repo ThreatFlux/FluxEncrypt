@@ -124,8 +124,8 @@ records.
 
 ## Payload record-buffer budget
 
-The v2 `Config::memory_limit_mb` contract bounds payload record working buffers
-in MiB (1,048,576 bytes). It conservatively reserves two chunk-sized buffers plus
+The v2 `Config::memory_limit_mb` contract bounds requested payload record
+buffer capacities in MiB (1,048,576 bytes). It conservatively reserves two chunk-sized buffers plus
 one 16-byte GCM tag, requiring
 `2 * chunk_size + 16 <= memory_limit_mb * 1024 * 1024`. Encryption uses
 `Config::stream_chunk_size` and must reject an over-budget reservation before
@@ -135,9 +135,9 @@ or actual record lengths, and must reject an over-budget reservation before
 writing plaintext. With a 1 MiB budget, 700 KiB and 512 KiB chunks are too large;
 524,280-byte chunks exactly fit the reservation.
 
-This is not a total-process RSS bound. Caller-owned input/output buffers,
-HPKE/provider allocations, and bounded header structures are excluded. The
-reservation is conservative even when an implementation reuses record storage.
+This does not bound actual allocator overhead or total-process RSS.
+Caller-owned input/output buffers, HPKE/provider allocations, and bounded
+header structures are excluded. The reservation is conservative even when an implementation reuses record storage.
 It does not change the wire format or its existing chunk-size and header bounds.
 
 Legacy `Config::validate` is unchanged; accepting a chunk no larger than the
