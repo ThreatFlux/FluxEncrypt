@@ -177,6 +177,29 @@ mod tests {
     #[cfg(feature = "serde")]
     use hpke::{OpModeR, aead::AesGcm128, kdf::HkdfSha256, setup_receiver};
 
+    #[cfg(feature = "serde")]
+    #[derive(serde::Deserialize)]
+    struct Record {
+        aad: String,
+        ct: String,
+        pt: String,
+    }
+
+    #[cfg(feature = "serde")]
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        kem_id: u16,
+        kdf_id: u16,
+        aead_id: u16,
+        #[serde(rename = "ikmR")]
+        recipient_seed: String,
+        #[serde(rename = "pkRm")]
+        recipient_public: String,
+        enc: String,
+        info: String,
+        encryptions: Vec<Record>,
+    }
+
     // hpkewg/hpke-pq/test-vectors.json at
     // 6433c8fce0b8b749dfc86c1095081a88698ccfab, KEM 0x0040,
     // KDF 0x0001, AEAD 0x0001. Compare a digest to keep the fixture compact.
@@ -194,25 +217,6 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn published_512_receiver_opens_ordered_records() {
-        #[derive(serde::Deserialize)]
-        struct Record {
-            aad: String,
-            ct: String,
-            pt: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct Vector {
-            kem_id: u16,
-            kdf_id: u16,
-            aead_id: u16,
-            #[serde(rename = "ikmR")]
-            recipient_seed: String,
-            #[serde(rename = "pkRm")]
-            recipient_public: String,
-            enc: String,
-            info: String,
-            encryptions: Vec<Record>,
-        }
         let vector: Vector =
             serde_json::from_str(include_str!("../../tests/fixtures/hpke-mlkem512.json")).unwrap();
         assert_eq!(
@@ -244,14 +248,18 @@ mod tests {
                 .unwrap();
             assert_eq!(plaintext, hex::decode(&record.pt).unwrap());
         }
+        assert_wrong_context_rejected(&private, &enc, &vector.encryptions[0]);
+    }
+
+    #[cfg(feature = "serde")]
+    fn assert_wrong_context_rejected(private: &PrivateKey, enc: &EncappedKey, first: &Record) {
         let mut wrong_context = setup_receiver::<AesGcm128, HkdfSha256, MlKem512>(
             &OpModeR::Base,
-            &private,
-            &enc,
+            private,
+            enc,
             b"wrong context",
         )
         .unwrap();
-        let first = &vector.encryptions[0];
         assert!(
             wrong_context
                 .open(
