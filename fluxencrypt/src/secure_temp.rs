@@ -33,54 +33,6 @@ fn checked_access_allowed_ace_sid(
     Some(sid)
 }
 
-#[cfg(test)]
-mod ace_validation_tests {
-    use super::checked_access_allowed_ace_sid;
-
-    #[test]
-    fn rejects_truncated_ace_and_sid_outside_acl() {
-        const MASK: u32 = 0x0012_3456;
-        // An ACL header followed by an access-allowed ACE for LocalSystem.
-        let mut acl = vec![0u8; 8];
-        let mut ace = [0u8; 20];
-        let ace_size = ace.len() as u16;
-        ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
-        ace[4..8].copy_from_slice(&MASK.to_le_bytes());
-        ace[8..].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
-        acl.extend_from_slice(&ace);
-        assert_eq!(
-            checked_access_allowed_ace_sid(&acl, 8, MASK),
-            Some(&ace[8..])
-        );
-
-        assert_eq!(checked_access_allowed_ace_sid(&acl[..27], 8, MASK), None);
-        assert_eq!(checked_access_allowed_ace_sid(&acl, usize::MAX, MASK), None);
-        assert_eq!(checked_access_allowed_ace_sid(&acl, 8, MASK ^ 1), None);
-
-        let mut malformed = acl.clone();
-        malformed[10..12].copy_from_slice(&24u16.to_le_bytes());
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-        malformed[10..12].copy_from_slice(&12u16.to_le_bytes());
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-
-        let mut malformed = acl.clone();
-        malformed[8] = 1; // Deny ACE, which has a different contract.
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-        malformed[8] = 0;
-        malformed[9] = 1; // Unexpected inheritance flag.
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-
-        let mut malformed = acl.clone();
-        malformed[16] = 2; // Unknown SID revision.
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-        malformed[16] = 1;
-        malformed[17] = 16; // More than the permitted 15 subauthorities.
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-        malformed[17] = 2; // Claimed SID length exceeds the ACE.
-        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
-    }
-}
-
 /// Create a private temporary file in `parent`, removed on drop unless persisted.
 ///
 /// Uses tempfile's private default permissions on non-Windows platforms.
@@ -648,5 +600,53 @@ pub(crate) mod tests {
                 "parent Users read grant did not reach the probe"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ace_validation_tests {
+    use super::checked_access_allowed_ace_sid;
+
+    #[test]
+    fn rejects_truncated_ace_and_sid_outside_acl() {
+        const MASK: u32 = 0x0012_3456;
+        // An ACL header followed by an access-allowed ACE for LocalSystem.
+        let mut acl = vec![0u8; 8];
+        let mut ace = [0u8; 20];
+        let ace_size = ace.len() as u16;
+        ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
+        ace[4..8].copy_from_slice(&MASK.to_le_bytes());
+        ace[8..].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        acl.extend_from_slice(&ace);
+        assert_eq!(
+            checked_access_allowed_ace_sid(&acl, 8, MASK),
+            Some(&ace[8..])
+        );
+
+        assert_eq!(checked_access_allowed_ace_sid(&acl[..27], 8, MASK), None);
+        assert_eq!(checked_access_allowed_ace_sid(&acl, usize::MAX, MASK), None);
+        assert_eq!(checked_access_allowed_ace_sid(&acl, 8, MASK ^ 1), None);
+
+        let mut malformed = acl.clone();
+        malformed[10..12].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[10..12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+
+        let mut malformed = acl.clone();
+        malformed[8] = 1; // Deny ACE, which has a different contract.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[8] = 0;
+        malformed[9] = 1; // Unexpected inheritance flag.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+
+        let mut malformed = acl.clone();
+        malformed[16] = 2; // Unknown SID revision.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[16] = 1;
+        malformed[17] = 16; // More than the permitted 15 subauthorities.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[17] = 2; // Claimed SID length exceeds the ACE.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
     }
 }
