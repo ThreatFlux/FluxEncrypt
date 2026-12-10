@@ -2,6 +2,85 @@
 
 use std::path::Path;
 
+/// Return the SID only when an access-allowed ACE fits within the copied ACL
+/// and contains exactly one structurally valid SID.
+#[cfg(any(windows, test))]
+fn checked_access_allowed_ace_sid(
+    acl: &[u8],
+    ace_offset: usize,
+    expected_mask: u32,
+) -> Option<&[u8]> {
+    const ACE_PREFIX_LEN: usize = 8; // ACE_HEADER and access mask.
+    const SID_PREFIX_LEN: usize = 8; // Revision, count, and identifier authority.
+    let header = acl.get(ace_offset..ace_offset.checked_add(4)?)?;
+    let ace_size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let ace = acl.get(ace_offset..ace_offset.checked_add(ace_size)?)?;
+    if ace.len() < ACE_PREFIX_LEN + SID_PREFIX_LEN
+        || ace[0] != 0 // ACCESS_ALLOWED_ACE_TYPE
+        || ace[1] != 0 // No inherited or other ACE flags.
+        || u32::from_le_bytes(ace[4..8].try_into().ok()?) != expected_mask
+    {
+        return None;
+    }
+    let sid = &ace[ACE_PREFIX_LEN..];
+    let subauthorities = usize::from(sid[1]);
+    if sid[0] != 1 // SID revision.
+        || subauthorities > 15
+        || sid.len() != SID_PREFIX_LEN + 4 * subauthorities
+    {
+        return None;
+    }
+    Some(sid)
+}
+
+#[cfg(test)]
+mod ace_validation_tests {
+    use super::checked_access_allowed_ace_sid;
+
+    #[test]
+    fn rejects_truncated_ace_and_sid_outside_acl() {
+        const MASK: u32 = 0x0012_3456;
+        // An ACL header followed by an access-allowed ACE for LocalSystem.
+        let mut acl = vec![0u8; 8];
+        let mut ace = [0u8; 20];
+        let ace_size = ace.len() as u16;
+        ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
+        ace[4..8].copy_from_slice(&MASK.to_le_bytes());
+        ace[8..].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        acl.extend_from_slice(&ace);
+        assert_eq!(
+            checked_access_allowed_ace_sid(&acl, 8, MASK),
+            Some(&ace[8..])
+        );
+
+        assert_eq!(checked_access_allowed_ace_sid(&acl[..27], 8, MASK), None);
+        assert_eq!(checked_access_allowed_ace_sid(&acl, usize::MAX, MASK), None);
+        assert_eq!(checked_access_allowed_ace_sid(&acl, 8, MASK ^ 1), None);
+
+        let mut malformed = acl.clone();
+        malformed[10..12].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[10..12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+
+        let mut malformed = acl.clone();
+        malformed[8] = 1; // Deny ACE, which has a different contract.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[8] = 0;
+        malformed[9] = 1; // Unexpected inheritance flag.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+
+        let mut malformed = acl.clone();
+        malformed[16] = 2; // Unknown SID revision.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[16] = 1;
+        malformed[17] = 16; // More than the permitted 15 subauthorities.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+        malformed[17] = 2; // Claimed SID length exceeds the ACE.
+        assert_eq!(checked_access_allowed_ace_sid(&malformed, 8, MASK), None);
+    }
+}
+
 /// Create a private temporary file in `parent`, removed on drop unless persisted.
 ///
 /// Uses tempfile's private default permissions on non-Windows platforms.
@@ -49,10 +128,11 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
         SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
+        ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-        GetSecurityDescriptorControl, GetTokenInformation, InitializeSecurityDescriptor,
-        NO_INHERITANCE, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        GetSecurityDescriptorControl, GetSecurityDescriptorLength, GetTokenInformation,
+        InitializeSecurityDescriptor, IsValidAcl, IsValidSecurityDescriptor, NO_INHERITANCE, PSID,
+        SE_DACL_PROTECTED, SE_SELF_RELATIVE, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
         SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
         TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
     };
@@ -283,7 +363,12 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
     if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if control & SE_DACL_PROTECTED == 0 {
+    if control & (SE_DACL_PROTECTED | SE_SELF_RELATIVE) != (SE_DACL_PROTECTED | SE_SELF_RELATIVE) {
+        return Err(invalid_acl());
+    }
+    // SAFETY: GetSecurityInfo returned live pointers into its own allocation.
+    // These APIs check descriptor/ACL structure, not individual ACE contents.
+    if unsafe { IsValidSecurityDescriptor(descriptor) } == 0 || unsafe { IsValidAcl(dacl) } == 0 {
         return Err(invalid_acl());
     }
     let mut acl_info = ACL_SIZE_INFORMATION::default();
@@ -302,6 +387,28 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
     if acl_info.AceCount != expected_ace_count {
         return Err(invalid_acl());
     }
+    // GetSecurityInfo owns the self-relative descriptor allocation. The Win32
+    // length API is our allocation-size trust boundary; keep every ACE read
+    // within that reported descriptor and ACL range.
+    // SAFETY: GetSecurityInfo returned a live, structurally valid descriptor.
+    let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+    let descriptor_start = descriptor as usize;
+    let acl_start = dacl as usize;
+    let descriptor_end = descriptor_start
+        .checked_add(descriptor_len)
+        .ok_or_else(invalid_acl)?;
+    let acl_len = acl_info.AclBytesInUse as usize;
+    let acl_end = acl_start.checked_add(acl_len).ok_or_else(invalid_acl)?;
+    if acl_len < size_of::<ACL>() || acl_start < descriptor_start || acl_end > descriptor_end {
+        return Err(invalid_acl());
+    }
+    // SAFETY: The complete ACL header lies in the descriptor range above.
+    if acl_len > unsafe { (*dacl).AclSize as usize } {
+        return Err(invalid_acl());
+    }
+    // SAFETY: The ACL and its reported used bytes lie within the live
+    // self-relative security descriptor, as checked immediately above.
+    let acl_bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl_len) };
     let mut saw_user = false;
     let mut saw_system = false;
     for index in 0..acl_info.AceCount {
@@ -310,18 +417,16 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: The ACL was built with ACCESS_ALLOWED_ACE entries above.
-        let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-        if allowed.Header.AceType != 0
-            || allowed.Header.AceFlags != 0
-            || allowed.Mask != FILE_ALL_ACCESS
-        {
+        let ace_start = ace as usize;
+        let ace_offset = ace_start.checked_sub(acl_start).ok_or_else(invalid_acl)?;
+        if !ace_start.is_multiple_of(std::mem::align_of::<u32>()) {
             return Err(invalid_acl());
         }
-        let sid = (&allowed.SidStart as *const u32)
-            .cast_mut()
-            .cast::<c_void>();
-        // SAFETY: Both SIDs remain live for the duration of this check.
+        let sid_bytes = checked_access_allowed_ace_sid(acl_bytes, ace_offset, FILE_ALL_ACCESS)
+            .ok_or_else(invalid_acl)?;
+        let sid = sid_bytes.as_ptr().cast_mut().cast::<c_void>();
+        // SAFETY: The parsed SID and both expected SIDs are valid and live for
+        // this comparison. The parsed SID fits entirely within the copied ACL.
         if unsafe { EqualSid(sid, user_sid) } != 0 {
             saw_user = true;
             if user_is_system {
