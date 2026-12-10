@@ -286,6 +286,9 @@ jobs:
         set -euo pipefail
         cargo bench --locked --bench encryption_benchmarks -- --output-format bencher | tee benchmark_output.txt
         grep -Eq '^test .* \.\.\. bench: +[0-9]' benchmark_output.txt
+        for case in rsa4096_v1_encrypt hybrid_p256_mlkem768_v2_encrypt rsa4096_v1_decrypt hybrid_p256_mlkem768_v2_decrypt; do
+          grep -Eq "^test file_1mib_v1_vs_v2/${case} \.\.\. bench: +[0-9]" benchmark_output.txt
+        done
     - name: Report v1 and v2 format sizes
       shell: bash
       run: |

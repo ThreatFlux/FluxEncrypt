@@ -1,11 +1,19 @@
-# V2 format size and stream throughput
+# V2 format size and file/stream throughput
 
-The CI `Benchmark` job now runs the existing Criterion suite with an additional
-1 MiB stream comparison: v1 RSA-4096 versus v2 P-256+ML-KEM-768. It also runs
+The CI `Benchmark` job runs the existing Criterion suite with paired 1 MiB
+stream and file comparisons: v1 RSA-4096 versus v2 P-256+ML-KEM-768. It also runs
 `v2_format_metrics` and uploads both raw outputs in the
 `v2-format-and-throughput` artifact. These report actual envelope sizes and
 same-host throughput instead of asserting that one format is always smaller
 or faster.
+
+The file comparison uses the same 1 MiB plaintext for both profiles. Each
+encryption benchmark writes a complete ciphertext file; each decryption
+benchmark reads a ciphertext prepared with its matching profile. Timed
+iterations include file opening, writes, and final publication. Each iteration
+removes the previous output first, so filesystem behavior is part of
+the measured end-to-end path. To run only this comparison locally, use
+`cargo bench --locked -p fluxencrypt --bench encryption_benchmarks -- file_1mib_v1_vs_v2 --output-format bencher`.
 
 ## Local candidate measurement
 
@@ -22,7 +30,8 @@ v2 changes. The command was
 | RSA-4096 v1 decrypt | 54.691 ms | 18.3 MiB/s |
 | P-256+ML-KEM-768 v2 decrypt | 0.947 ms | 1,056 MiB/s |
 
-These are one machine's measurements, not guaranteed throughput. Criterion
+These are one machine's **stream** measurements, not guaranteed throughput or
+file measurements. Criterion
 warned that its original 3-second target could not complete ten samples for
 the RSA decrypt case; the checked-in benchmark now uses an 8-second target.
 Use the exact-head hosted artifact for the release comparison.

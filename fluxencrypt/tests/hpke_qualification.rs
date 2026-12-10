@@ -5,7 +5,7 @@ use hpke::{
     Deserializable, OpModeR, Serializable,
     aead::{Aead, AesGcm256},
     kdf::{HkdfSha384, Kdf, KdfShake128},
-    kem::{Kem, MlKem768P256, MlKem1024P384},
+    kem::{Kem, MlKem768P256, MlKem1024, MlKem1024P384},
     setup_receiver,
 };
 use serde::Deserialize;
@@ -85,4 +85,9 @@ fn mlkem768_p256_opens_the_published_aes256_gcm_vector() {
 #[test]
 fn mlkem1024_p384_opens_the_published_aes256_gcm_vector() {
     check_receiver::<MlKem1024P384, HkdfSha384>(include_str!("fixtures/hpke-mlkem1024-p384.json"));
+}
+
+#[test]
+fn mlkem1024_opens_the_published_aes256_gcm_vector() {
+    check_receiver::<MlKem1024, HkdfSha384>(include_str!("fixtures/hpke-mlkem1024.json"));
 }
