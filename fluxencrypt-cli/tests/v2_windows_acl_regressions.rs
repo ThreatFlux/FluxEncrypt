@@ -40,18 +40,19 @@ fn grant_inherited_users_read(directory: &Path) {
 #[cfg(windows)]
 fn assert_file_users_acl(path: &Path, private: bool) {
     use std::ffi::c_void;
-    use std::mem::size_of;
+    use std::mem::{align_of, size_of};
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
+        ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-        GetSecurityDescriptorControl, INHERITED_ACE, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE,
+        GetSecurityDescriptorControl, GetSecurityDescriptorLength, INHERITED_ACE, IsValidAcl,
+        IsValidSecurityDescriptor, SE_DACL_PROTECTED, SE_SELF_RELATIVE, SECURITY_MAX_SID_SIZE,
         WinBuiltinUsersSid,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_READ_DATA};
 
     let file = fs::File::open(path).unwrap();
     let mut dacl: *mut ACL = null_mut();
@@ -88,6 +89,10 @@ fn assert_file_users_acl(path: &Path, private: bool) {
         0
     );
     assert_eq!(control & SE_DACL_PROTECTED != 0, private);
+    assert_ne!(control & SE_SELF_RELATIVE, 0);
+    // SAFETY: Both pointers came from the live GetSecurityInfo descriptor.
+    assert_ne!(unsafe { IsValidSecurityDescriptor(descriptor) }, 0);
+    assert_ne!(unsafe { IsValidAcl(dacl) }, 0);
 
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: dacl points into the live descriptor.
@@ -120,28 +125,47 @@ fn assert_file_users_acl(path: &Path, private: bool) {
         },
         0
     );
+    // SAFETY: The self-relative descriptor is live and validated above.
+    let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+    let descriptor_start = descriptor as usize;
+    let acl_start = dacl as usize;
+    let descriptor_end = descriptor_start.checked_add(descriptor_len).unwrap();
+    let acl_len = info.AclBytesInUse as usize;
+    let acl_end = acl_start.checked_add(acl_len).unwrap();
+    assert!(acl_len >= size_of::<ACL>());
+    assert!(acl_start >= descriptor_start && acl_end <= descriptor_end);
+    // SAFETY: The ACL header is inside the descriptor range just checked.
+    assert!(acl_len <= unsafe { (*dacl).AclSize as usize });
+    // SAFETY: The used ACL bytes lie inside the live descriptor allocation.
+    let acl_bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl_len) };
     let mut saw_inherited_users_read = false;
     for index in 0..info.AceCount {
         let mut ace = null_mut();
         // SAFETY: The index is within the ACL's reported ACE count.
         assert_ne!(unsafe { GetAce(dacl, index, &mut ace) }, 0);
-        // SAFETY: Every ACE begins with a standard header.
-        let header = unsafe { &*(ace as *const windows_sys::Win32::Security::ACE_HEADER) };
-        if header.AceType != 0 {
+        let ace_start = ace as usize;
+        assert!(ace_start.is_multiple_of(align_of::<u32>()));
+        let ace_offset = ace_start.checked_sub(acl_start).unwrap();
+        assert!(ace_offset >= size_of::<ACL>());
+        let ace_bytes = checked_ace_bytes(acl_bytes, ace_offset).expect("ACE exceeds ACL bounds");
+        if ace_bytes[0] != 0 {
+            assert!(!private, "private ACL contains a non-access-allowed ACE");
             continue;
         }
-        // SAFETY: The type check above identifies an ACCESS_ALLOWED_ACE.
-        let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-        let sid = (&allowed.SidStart as *const u32)
-            .cast_mut()
-            .cast::<c_void>();
-        // SAFETY: Both SID buffers stay live during comparison.
+        let (flags, mask, sid_bytes) =
+            checked_access_allowed_ace(ace_bytes).expect("access-allowed ACE has invalid SID");
+        let sid = sid_bytes.as_ptr().cast_mut().cast::<c_void>();
+        // SAFETY: The SID was checked to fit in the live ACL and has a valid
+        // revision and subauthority count; users_sid is a well-known SID.
         if unsafe { EqualSid(sid, users_sid.as_mut_ptr().cast()) } != 0 {
             assert!(!private, "plaintext file grants BUILTIN Users access");
-            if u32::from(header.AceFlags) & INHERITED_ACE != 0 && allowed.Mask & FILE_READ_DATA != 0
-            {
+            if u32::from(flags) & INHERITED_ACE != 0 && mask & FILE_READ_DATA != 0 {
                 saw_inherited_users_read = true;
             }
+        }
+        if private {
+            assert_eq!(flags, 0, "private ACL contains inherited ACE");
+            assert_eq!(mask, FILE_ALL_ACCESS, "private ACL has unexpected mask");
         }
     }
     if !private {
@@ -150,6 +174,50 @@ fn assert_file_users_acl(path: &Path, private: bool) {
             "the parent Users read grant did not reach the probe"
         );
     }
+}
+
+fn checked_ace_bytes(acl: &[u8], offset: usize) -> Option<&[u8]> {
+    let header = acl.get(offset..offset.checked_add(4)?)?;
+    let ace_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    if ace_len < 4 {
+        return None;
+    }
+    acl.get(offset..offset.checked_add(ace_len)?)
+}
+
+fn checked_access_allowed_ace(ace: &[u8]) -> Option<(u8, u32, &[u8])> {
+    if ace.len() < 16 || ace[0] != 0 {
+        return None;
+    }
+    let sid = &ace[8..];
+    let subauthorities = usize::from(sid[1]);
+    if sid[0] != 1 || subauthorities > 15 || sid.len() != 8 + 4 * subauthorities {
+        return None;
+    }
+    let mask = u32::from_le_bytes(ace[4..8].try_into().ok()?);
+    Some((ace[1], mask, sid))
+}
+
+#[test]
+fn ace_parser_rejects_truncated_and_malformed_sids() {
+    let mut acl = vec![0u8; 8];
+    let mut ace = [0u8; 20];
+    ace[2..4].copy_from_slice(&20u16.to_le_bytes());
+    ace[8..].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+    acl.extend_from_slice(&ace);
+    assert_eq!(
+        checked_access_allowed_ace(checked_ace_bytes(&acl, 8).unwrap()),
+        Some((0, 0, &ace[8..][..]))
+    );
+    assert_eq!(checked_ace_bytes(&acl[..27], 8), None);
+    acl[10..12].copy_from_slice(&24u16.to_le_bytes());
+    assert_eq!(checked_ace_bytes(&acl, 8), None);
+    acl[10..12].copy_from_slice(&20u16.to_le_bytes());
+    acl[17] = 2;
+    assert_eq!(
+        checked_access_allowed_ace(checked_ace_bytes(&acl, 8).unwrap()),
+        None
+    );
 }
 
 #[cfg(windows)]
