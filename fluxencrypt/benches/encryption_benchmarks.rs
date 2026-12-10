@@ -1,7 +1,10 @@
 //! Comprehensive benchmark suite for FluxEncrypt encryption operations.
 #![allow(clippy::result_large_err)]
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use fluxencrypt::encryption::aes_gcm::{AesGcmCipher, AesKey};
 use fluxencrypt::keys::KeyPair;
 use fluxencrypt::stream::{FileStreamCipher, StreamCipher};
@@ -585,7 +588,27 @@ fn bench_stream_profiles(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(plaintext.len() as u64));
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(8));
+    bench_stream_encryptions(&mut group, &legacy, &v2, &rsa, &v2_key, &plaintext);
+    bench_stream_decryptions(
+        &mut group,
+        &legacy,
+        &v2,
+        &rsa,
+        &v2_key,
+        &legacy_ciphertext,
+        &v2_ciphertext,
+    );
+    group.finish();
+}
 
+fn bench_stream_encryptions(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    legacy: &StreamCipher,
+    v2: &V2Cipher,
+    rsa: &KeyPair,
+    v2_key: &RecipientKeyPair,
+    plaintext: &[u8],
+) {
     group.bench_function("rsa4096_v1_encrypt", |b| {
         b.iter(|| {
             let mut output = Vec::new();
@@ -613,6 +636,17 @@ fn bench_stream_profiles(c: &mut Criterion) {
             black_box((count, output));
         });
     });
+}
+
+fn bench_stream_decryptions(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    legacy: &StreamCipher,
+    v2: &V2Cipher,
+    rsa: &KeyPair,
+    v2_key: &RecipientKeyPair,
+    legacy_ciphertext: &[u8],
+    v2_ciphertext: &[u8],
+) {
     group.bench_function("rsa4096_v1_decrypt", |b| {
         b.iter(|| {
             let mut output = Vec::new();
@@ -640,7 +674,6 @@ fn bench_stream_profiles(c: &mut Criterion) {
             black_box((count, output));
         });
     });
-    group.finish();
 }
 
 /// Include file open, staged publication, and filesystem writes for both paths.

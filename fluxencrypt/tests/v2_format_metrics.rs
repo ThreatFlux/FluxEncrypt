@@ -22,11 +22,20 @@ fn compare_v2_default_and_high_assurance_with_legacy_rsa4096() {
     let rsa = KeyPair::generate(4096).expect("legacy default key");
     let default = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768).unwrap();
     let high = RecipientKeyPair::generate(RecipientSuite::HybridP384MlKem1024).unwrap();
-    let legacy_blob = HybridCipher::default();
-    let legacy_stream = StreamCipher::default();
     let v2 = V2Cipher::default();
 
     println!("size,format,profile,plaintext_bytes,ciphertext_bytes,overhead_bytes");
+    report_blob_sizes(&rsa, &default, &high, &v2);
+    report_stream_sizes(&rsa, &default, &high, &v2);
+}
+
+fn report_blob_sizes(
+    rsa: &KeyPair,
+    default: &RecipientKeyPair,
+    high: &RecipientKeyPair,
+    v2: &V2Cipher,
+) {
+    let legacy_blob = HybridCipher::default();
     for size in [0, 1, 64 * 1024, 512 * 1024] {
         let plaintext = vec![0x5au8; size];
         let v1_bytes = legacy_blob.encrypt(rsa.public_key(), &plaintext).unwrap();
@@ -40,7 +49,15 @@ fn compare_v2_default_and_high_assurance_with_legacy_rsa4096() {
         report("blob", "p256_mlkem768_v2", size, v2_default.len());
         report("blob", "p384_mlkem1024_v2", size, v2_high.len());
     }
+}
 
+fn report_stream_sizes(
+    rsa: &KeyPair,
+    default: &RecipientKeyPair,
+    high: &RecipientKeyPair,
+    v2: &V2Cipher,
+) {
+    let legacy_stream = StreamCipher::default();
     let plaintext = vec![0x5au8; 1024 * 1024];
     let mut v1_bytes = Vec::new();
     legacy_stream

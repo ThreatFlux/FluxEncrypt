@@ -139,6 +139,25 @@ pub fn execute(cmd: KeygenCommand) -> CommandResult {
 }
 
 fn execute_v2(cmd: KeygenCommand) -> CommandResult {
+    let suite = select_v2_suite(&cmd)?;
+    create_output_directory(&cmd.output_dir)?;
+    let public_path = cmd.output_dir.join(format!("{}.pub", cmd.name));
+    let private_path = cmd.output_dir.join(format!("{}.fek", cmd.name));
+    check_existing_files(&public_path, &private_path, cmd.force)?;
+
+    let pair = RecipientKeyPair::generate(suite)?;
+    write_v2_keypair(&pair, &public_path, &private_path, cmd.base64)?;
+    println!("Generated {} recipient keys", suite.name());
+    println!("  Public key: {}", public_path.display());
+    println!("  Private key: {}", private_path.display());
+    if cmd.show_public {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        println!("{}", STANDARD.encode(pair.public_key().to_bytes()));
+    }
+    Ok(())
+}
+
+fn select_v2_suite(cmd: &KeygenCommand) -> anyhow::Result<RecipientSuite> {
     if cmd.password.is_some() {
         return Err(anyhow::anyhow!(
             "Password-protected v2 private key export is not available; choose a protected key store"
@@ -149,7 +168,7 @@ fn execute_v2(cmd: KeygenCommand) -> CommandResult {
             "--interactive cannot be combined with --suite"
         ));
     }
-    let suite = if cmd.interactive {
+    if cmd.interactive {
         const LABELS: [&str; 7] = [
             "P-256 + ML-KEM-768 (default)",
             "P-384 + ML-KEM-1024",
@@ -173,33 +192,28 @@ fn execute_v2(cmd: KeygenCommand) -> CommandResult {
             .items(LABELS)
             .default(0)
             .interact()?;
-        suites[selection]
+        Ok(suites[selection])
     } else {
-        cmd.suite.unwrap_or_default()
-    };
-    create_output_directory(&cmd.output_dir)?;
-    let public_path = cmd.output_dir.join(format!("{}.pub", cmd.name));
-    let private_path = cmd.output_dir.join(format!("{}.fek", cmd.name));
-    check_existing_files(&public_path, &private_path, cmd.force)?;
+        Ok(cmd.suite.unwrap_or_default())
+    }
+}
 
-    let pair = RecipientKeyPair::generate(suite)?;
+fn write_v2_keypair(
+    pair: &RecipientKeyPair,
+    public_path: &Path,
+    private_path: &Path,
+    base64: bool,
+) -> CommandResult {
     let public_bytes = pair.public_key().to_bytes();
     let private_bytes = Zeroizing::new(pair.private_key().to_bytes());
-    if cmd.base64 {
+    if base64 {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        std::fs::write(&public_path, STANDARD.encode(&public_bytes))?;
+        std::fs::write(public_path, STANDARD.encode(&public_bytes))?;
         let encoded = Zeroizing::new(STANDARD.encode(&*private_bytes));
-        write_private_bytes_securely(&private_path, encoded.as_bytes())?;
+        write_private_bytes_securely(private_path, encoded.as_bytes())?;
     } else {
-        std::fs::write(&public_path, &public_bytes)?;
-        write_private_bytes_securely(&private_path, &private_bytes)?;
-    }
-    println!("Generated {} recipient keys", suite.name());
-    println!("  Public key: {}", public_path.display());
-    println!("  Private key: {}", private_path.display());
-    if cmd.show_public {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        println!("{}", STANDARD.encode(public_bytes));
+        std::fs::write(public_path, &public_bytes)?;
+        write_private_bytes_securely(private_path, &private_bytes)?;
     }
     Ok(())
 }

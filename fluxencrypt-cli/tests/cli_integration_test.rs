@@ -4,6 +4,7 @@ use assert_cmd::Command;
 use fluxencrypt::{RecipientPublicKey, RecipientSuite};
 use predicates::prelude::*;
 use std::fs;
+use std::path::Path;
 use tempfile::tempdir;
 
 fn get_cli_command() -> Command {
@@ -185,27 +186,30 @@ fn test_v2_multi_recipient_file_roundtrip_and_wrong_key() {
         .assert()
         .failure();
     assert!(!rejected.exists());
+    assert_legacy_key_rejects_v2_envelope(dir.path());
+}
 
+fn assert_legacy_key_rejects_v2_envelope(dir: &Path) {
     // A v2 envelope is never routed through the legacy RSA parser.
     get_cli_command()
         .args(["keygen", "--key-size", "2048", "--output-dir"])
-        .arg(dir.path())
+        .arg(dir)
         .args(["--name", "old"])
         .assert()
         .success();
     get_cli_command()
         .args(["decrypt", "--key"])
-        .arg(dir.path().join("old.pem"))
+        .arg(dir.join("old.pem"))
         .args(["--input"])
-        .arg(dir.path().join("input.enc"))
+        .arg(dir.join("input.enc"))
         .args(["--output"])
-        .arg(dir.path().join("wrong-format.txt"))
+        .arg(dir.join("wrong-format.txt"))
         .assert()
         .failure()
         .stderr(predicate::str::contains(
             "V2 envelope requires a matching v2 private recipient key",
         ));
-    assert!(!dir.path().join("wrong-format.txt").exists());
+    assert!(!dir.join("wrong-format.txt").exists());
 }
 
 #[test]
@@ -365,6 +369,11 @@ fn test_v2_stream_batch_verify_and_info() {
         .args(["--name", "second"])
         .assert()
         .success();
+    assert_v2_stream_verify_and_info(&dir);
+    assert_v2_batch_roundtrip(&dir);
+}
+
+fn assert_v2_stream_verify_and_info(dir: &tempfile::TempDir) {
     let public = dir.path().join("recipient.pub");
     let private = dir.path().join("recipient.fek");
     let second_public = dir.path().join("second.pub");
@@ -412,7 +421,12 @@ fn test_v2_stream_batch_verify_and_info() {
         .assert()
         .success();
     assert_eq!(fs::read(&decrypted).unwrap(), content);
+}
 
+fn assert_v2_batch_roundtrip(dir: &tempfile::TempDir) {
+    let public = dir.path().join("recipient.pub");
+    let second_public = dir.path().join("second.pub");
+    let second_private = dir.path().join("second.fek");
     let inputs = dir.path().join("batch-input");
     let ciphertexts = dir.path().join("batch-encrypted");
     let outputs = dir.path().join("batch-decrypted");

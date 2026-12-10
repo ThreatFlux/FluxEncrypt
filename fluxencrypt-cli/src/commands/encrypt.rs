@@ -91,12 +91,7 @@ pub fn execute(cmd: EncryptCommand) -> CommandResult {
 }
 
 fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult {
-    let mut recipients = vec![primary];
-    for path in &cmd.recipients {
-        let key = crate::commands::v2::public_key(Some(path))?
-            .ok_or_else(|| anyhow::anyhow!("Recipient key is not a v2 public bundle: {path}"))?;
-        recipients.push(key);
-    }
+    let recipients = v2_recipients(primary, &cmd.recipients)?;
     let cipher = V2Cipher::default();
     match determine_input_source(&cmd) {
         InputSource::File(input) => {
@@ -104,37 +99,63 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
             crate::commands::v2::encrypt_file(&cipher, &recipients, &input, &output)?;
             println!("Encrypted {input} to {output} with v2 authenticated file format");
         }
-        InputSource::DirectData(data) => {
-            let ciphertext = cipher.encrypt_blob(&recipients, data.as_bytes())?;
-            if let Some(output) = cmd.output {
-                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
-                print_file_success_message(&output, cmd.raw, "v2 data");
-            } else {
-                print_encoded_to_stdout(&ciphertext);
-            }
-        }
-        InputSource::EnvFile(path) => {
-            let plaintext = read_v2_blob_input(fs::File::open(path)?)?;
-            let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
-            if let Some(output) = cmd.output {
-                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
-                print_file_success_message(&output, cmd.raw, "v2 environment file");
-            } else {
-                print_encoded_to_stdout(&ciphertext);
-            }
-        }
-        InputSource::Stdin => {
-            let plaintext = read_v2_blob_input(io::stdin().lock())?;
-            let ciphertext = cipher.encrypt_blob(&recipients, &plaintext)?;
-            if let Some(output) = cmd.output {
-                write_encrypted_to_file(&ciphertext, &output, cmd.raw)?;
-                print_file_success_message(&output, cmd.raw, "v2 stdin data");
-            } else {
-                print_encoded_to_stdout(&ciphertext);
-            }
-        }
+        InputSource::DirectData(data) => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            data.as_bytes(),
+            cmd.output,
+            cmd.raw,
+            "v2 data",
+        )?,
+        InputSource::EnvFile(path) => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            &read_v2_blob_input(fs::File::open(path)?)?,
+            cmd.output,
+            cmd.raw,
+            "v2 environment file",
+        )?,
+        InputSource::Stdin => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            &read_v2_blob_input(io::stdin().lock())?,
+            cmd.output,
+            cmd.raw,
+            "v2 stdin data",
+        )?,
     }
     Ok(())
+}
+
+fn encrypt_v2_blob(
+    cipher: &V2Cipher,
+    recipients: &[RecipientPublicKey],
+    plaintext: &[u8],
+    output: Option<String>,
+    raw: bool,
+    label: &str,
+) -> CommandResult {
+    let ciphertext = cipher.encrypt_blob(recipients, plaintext)?;
+    if let Some(output) = output {
+        write_encrypted_to_file(&ciphertext, &output, raw)?;
+        print_file_success_message(&output, raw, label);
+    } else {
+        print_encoded_to_stdout(&ciphertext);
+    }
+    Ok(())
+}
+
+fn v2_recipients(
+    primary: RecipientPublicKey,
+    paths: &[String],
+) -> anyhow::Result<Vec<RecipientPublicKey>> {
+    let mut recipients = vec![primary];
+    for path in paths {
+        let key = crate::commands::v2::public_key(Some(path))?
+            .ok_or_else(|| anyhow::anyhow!("Recipient key is not a v2 public bundle: {path}"))?;
+        recipients.push(key);
+    }
+    Ok(recipients)
 }
 
 fn read_v2_blob_input(reader: impl Read) -> anyhow::Result<Vec<u8>> {
