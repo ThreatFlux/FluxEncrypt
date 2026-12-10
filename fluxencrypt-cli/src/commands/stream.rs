@@ -169,9 +169,18 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
     validate_stream_input(&cmd.input)?;
     let mut input_file = fs::File::open(&cmd.input)?;
     let mut magic = [0u8; 4];
-    input_file.read_exact(&mut magic)?;
-    crate::commands::v2::reject_v2_bytes(&magic)?;
-    let reader = Cursor::new(magic).chain(input_file);
+    // A legacy empty ciphertext is valid. Probe one byte first so a partial,
+    // nonempty chunk-length prefix still fails before reaching the decoder.
+    let prefix_len = match input_file.read_exact(&mut magic[..1]) {
+        Ok(()) => {
+            input_file.read_exact(&mut magic[1..])?;
+            magic.len()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+        Err(error) => return Err(error.into()),
+    };
+    crate::commands::v2::reject_v2_bytes(&magic[..prefix_len])?;
+    let reader = Cursor::new(&magic[..prefix_len]).chain(input_file);
     let private_key = load_stream_private_key(&key_data)?;
     let file_size = get_stream_file_size(&cmd.input)?;
 

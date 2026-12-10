@@ -19,6 +19,21 @@ fn v2_keys(directory: &Path) {
         .success();
 }
 
+fn legacy_keys(directory: &Path) {
+    cli()
+        .args([
+            "keygen",
+            "--legacy-rsa",
+            "--key-size",
+            "2048",
+            "--output-dir",
+        ])
+        .arg(directory)
+        .args(["--name", "legacy"])
+        .assert()
+        .success();
+}
+
 #[test]
 fn test_v2_feedback_batch_continues_after_output_parent_error() {
     let dir = tempdir().unwrap();
@@ -158,6 +173,71 @@ fn test_v2_feedback_legacy_batch_continues_after_v2_rejection() {
         fs::read_to_string(output.join("legacy.enc.enc")).unwrap(),
         "legacy plaintext"
     );
+}
+
+#[test]
+fn test_v2_feedback_empty_legacy_stream_roundtrips() {
+    let dir = tempdir().unwrap();
+    legacy_keys(dir.path());
+    let input = dir.path().join("empty.txt");
+    let ciphertext = dir.path().join("empty.enc");
+    let output = dir.path().join("empty.out");
+    fs::write(&input, b"").unwrap();
+    cli()
+        .args(["stream-encrypt", "--key"])
+        .arg(dir.path().join("legacy.pub"))
+        .args(["--input"])
+        .arg(&input)
+        .args(["--output"])
+        .arg(&ciphertext)
+        .assert()
+        .success();
+    assert!(fs::read(&ciphertext).unwrap().is_empty());
+    cli()
+        .args(["stream-decrypt", "--key"])
+        .arg(dir.path().join("legacy.pem"))
+        .args(["--input"])
+        .arg(&ciphertext)
+        .args(["--output"])
+        .arg(&output)
+        .assert()
+        .success();
+    assert!(fs::read(&output).unwrap().is_empty());
+}
+
+#[test]
+fn test_v2_feedback_legacy_stream_prefix_rejects_partial_and_v2() {
+    let dir = tempdir().unwrap();
+    legacy_keys(dir.path());
+    let ciphertext = dir.path().join("malformed.enc");
+    let output = dir.path().join("malformed.out");
+    for malformed in [b"F".as_slice(), b"FXE".as_slice()] {
+        fs::write(&ciphertext, malformed).unwrap();
+        cli()
+            .args(["stream-decrypt", "--key"])
+            .arg(dir.path().join("legacy.pem"))
+            .args(["--input"])
+            .arg(&ciphertext)
+            .args(["--output"])
+            .arg(&output)
+            .assert()
+            .failure();
+        assert!(!output.exists());
+    }
+    fs::write(&ciphertext, b"FXE2").unwrap();
+    cli()
+        .args(["stream-decrypt", "--key"])
+        .arg(dir.path().join("legacy.pem"))
+        .args(["--input"])
+        .arg(&ciphertext)
+        .args(["--output"])
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "V2 envelope requires a matching v2 private recipient key",
+        ));
+    assert!(!output.exists());
 }
 
 #[test]
