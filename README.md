@@ -46,7 +46,7 @@ A Rust SDK and CLI for recipient encryption of blobs, files, and streams. New v2
 
 ### 🛡️ Security
 - **Memory Protection**: Transient v2 secret material is zeroized; exported private key bundles require protected storage
-- **Timing limitations**: RSA private-key operations have the unpatched [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) timing advisory; see [modernization notes](https://github.com/ThreatFlux/FluxEncrypt/blob/main/docs/MODERNIZATION.md).
+- **RSA timing**: Current `rsa 0.10.0` includes the [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) fix; private OAEP decryption uses AWS-LC. The published 0.5 compatibility harness retains an older RSA dependency; see [modernization notes](https://github.com/ThreatFlux/FluxEncrypt/blob/main/docs/MODERNIZATION.md).
 - **Secure Random Generation**: Cryptographically secure randomness
 - **Environment Integration**: Secure secret management from environment variables
 
