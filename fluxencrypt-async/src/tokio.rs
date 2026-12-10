@@ -648,8 +648,7 @@ mod tests {
         assert_eq!(recovered, plaintext);
     }
 
-    #[tokio::test]
-    async fn published_unframed_async_rsa_fixture_has_explicit_migration() {
+    async fn published_unframed_fixture() -> (std::path::PathBuf, Vec<u8>, PrivateKey) {
         use fluxencrypt::keys::storage::KeyStorage;
 
         // A one-chunk async stream from v0.8.5 was exactly a HybridCipher blob.
@@ -664,6 +663,12 @@ mod tests {
                 Some("fixture-only-password"),
             )
             .unwrap();
+        (fixture, ciphertext, private)
+    }
+
+    #[tokio::test]
+    async fn published_unframed_async_rsa_fixture_has_explicit_migration() {
+        let (fixture, ciphertext, private) = published_unframed_fixture().await;
         let expected = b"FluxEncrypt v0.8.5 legacy RSA-4096 fixture";
 
         let (mut source, reader) = tokio::io::duplex(1024);
