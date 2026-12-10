@@ -22,10 +22,7 @@ fn v2_keys(directory: &Path) {
 
 #[cfg(unix)]
 fn run_fifo_decrypt(output_to_file: bool) {
-    use std::io::Write;
-    use std::process::{Command as StdCommand, Stdio};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::process::Command as StdCommand;
 
     let dir = tempdir().unwrap();
     v2_keys(dir.path());
@@ -43,47 +40,17 @@ fn run_fifo_decrypt(output_to_file: bool) {
         .success();
     let bytes = fs::read(ciphertext).unwrap();
     let fifo = dir.path().join("ciphertext.fifo");
-    assert!(
-        StdCommand::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let writer = thread::spawn({
-        let fifo = fifo.clone();
-        move || {
-            let mut pipe = fs::OpenOptions::new().write(true).open(fifo).unwrap();
-            pipe.write_all(&bytes).unwrap();
-        }
-    });
-
     let destination = dir.path().join("plaintext.txt");
     let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
     command
         .args(["decrypt", "--key"])
         .arg(dir.path().join("recipient.fek"))
         .args(["--input"])
-        .arg(&fifo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(&fifo);
     if output_to_file {
         command.args(["--output"]).arg(&destination);
     }
-    let mut child = command.spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            panic!("single-writer v2 FIFO decrypt timed out");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let result = child.wait_with_output().unwrap();
-    writer.join().unwrap();
+    let result = run_one_writer_fifo(command, &fifo, bytes);
     assert!(
         result.status.success(),
         "{}",
@@ -124,8 +91,6 @@ fn run_one_writer_fifo_with_timeout(
     payload: Vec<u8>,
     timeout: std::time::Duration,
 ) -> std::process::Output {
-    use std::io::{self, Write};
-    use std::os::unix::fs::OpenOptionsExt;
     use std::process::{Command as StdCommand, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -146,46 +111,7 @@ fn run_one_writer_fifo_with_timeout(
     let fifo_path = fifo.to_path_buf();
     // A nonblocking writer can stop at the deadline even if the child exits
     // before ever opening its FIFO reader.
-    let writer = thread::spawn(move || -> io::Result<()> {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "FIFO reader did not open",
-                ));
-            }
-            match fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo_path)
-            {
-                Ok(mut pipe) => {
-                    let mut remaining = payload.as_slice();
-                    while !remaining.is_empty() {
-                        if Instant::now() >= deadline {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "FIFO write timed out",
-                            ));
-                        }
-                        match pipe.write(remaining) {
-                            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                            Ok(count) => remaining = &remaining[count..],
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    });
+    let writer = thread::spawn(move || write_fifo_payload(fifo_path, payload, deadline));
 
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -205,6 +131,57 @@ fn run_one_writer_fifo_with_timeout(
         writer_result.unwrap();
     }
     output
+}
+
+#[cfg(unix)]
+fn write_fifo_payload(
+    fifo_path: std::path::PathBuf,
+    payload: Vec<u8>,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FIFO reader did not open",
+            ));
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+        {
+            Ok(mut pipe) => {
+                let mut remaining = payload.as_slice();
+                while !remaining.is_empty() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "FIFO write timed out",
+                        ));
+                    }
+                    match pipe.write(remaining) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                        Ok(count) => remaining = &remaining[count..],
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(unix)]
