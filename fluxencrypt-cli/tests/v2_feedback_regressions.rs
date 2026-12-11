@@ -287,6 +287,43 @@ fn test_v2_feedback_blob_inputs_are_bounded() {
 }
 
 #[test]
+fn test_v2_feedback_empty_env_file_roundtrips_but_empty_stdin_is_rejected() {
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    let env = dir.path().join("empty.env");
+    let ciphertext = dir.path().join("empty.b64");
+    let plaintext = dir.path().join("empty.out");
+    fs::write(&env, b"").unwrap();
+    cli()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--env"])
+        .arg(&env)
+        .args(["--output"])
+        .arg(&ciphertext)
+        .assert()
+        .success();
+    cli()
+        .args(["decrypt", "--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .args(["--input"])
+        .arg(&ciphertext)
+        .args(["--output"])
+        .arg(&plaintext)
+        .assert()
+        .success();
+    assert!(fs::read(plaintext).unwrap().is_empty());
+
+    cli()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No input data provided"));
+}
+
+#[test]
 fn test_v2_feedback_leading_dot_glob_encrypt_preserves_structure() {
     let dir = tempdir().unwrap();
     v2_keys(dir.path());

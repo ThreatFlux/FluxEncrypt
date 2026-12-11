@@ -81,7 +81,28 @@ fn run_one_writer_fifo(
     fifo: &Path,
     payload: Vec<u8>,
 ) -> std::process::Output {
-    run_one_writer_fifo_with_timeout(command, fifo, payload, std::time::Duration::from_secs(5))
+    run_one_writer_fifo_with_timeout(
+        command,
+        fifo,
+        payload,
+        std::time::Duration::from_secs(5),
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn run_one_writer_fifo_unlinked(
+    command: std::process::Command,
+    fifo: &Path,
+    payload: Vec<u8>,
+) -> std::process::Output {
+    run_one_writer_fifo_with_timeout(
+        command,
+        fifo,
+        payload,
+        std::time::Duration::from_secs(5),
+        true,
+    )
 }
 
 #[cfg(unix)]
@@ -90,6 +111,7 @@ fn run_one_writer_fifo_with_timeout(
     fifo: &Path,
     payload: Vec<u8>,
     timeout: std::time::Duration,
+    unlink_after_open: bool,
 ) -> std::process::Output {
     use std::process::{Command as StdCommand, Stdio};
     use std::thread;
@@ -111,7 +133,8 @@ fn run_one_writer_fifo_with_timeout(
     let fifo_path = fifo.to_path_buf();
     // A nonblocking writer can stop at the deadline even if the child exits
     // before ever opening its FIFO reader.
-    let writer = thread::spawn(move || write_fifo_payload(fifo_path, payload, deadline));
+    let writer =
+        thread::spawn(move || write_fifo_payload(fifo_path, payload, deadline, unlink_after_open));
 
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -138,6 +161,7 @@ fn write_fifo_payload(
     fifo_path: std::path::PathBuf,
     payload: Vec<u8>,
     deadline: std::time::Instant,
+    unlink_after_open: bool,
 ) -> std::io::Result<()> {
     use std::io::{self, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -157,6 +181,9 @@ fn write_fifo_payload(
             .open(&fifo_path)
         {
             Ok(mut pipe) => {
+                if unlink_after_open {
+                    fs::remove_file(&fifo_path)?;
+                }
                 let mut remaining = payload.as_slice();
                 while !remaining.is_empty() {
                     if Instant::now() >= deadline {
@@ -279,8 +306,7 @@ fn test_v2_feedback_legacy_ciphertext_fifo_is_read_once() {
 }
 
 #[cfg(unix)]
-#[test]
-fn test_v2_feedback_legacy_stream_ciphertext_fifo_is_read_once() {
+fn run_legacy_stream_ciphertext_fifo_decrypt(unlink_after_open: bool) {
     use std::process::Command as StdCommand;
 
     let dir = tempdir().unwrap();
@@ -313,13 +339,30 @@ fn test_v2_feedback_legacy_stream_ciphertext_fifo_is_read_once() {
         .arg(&fifo)
         .args(["--output"])
         .arg(&output);
-    let result = run_one_writer_fifo(decrypt, &fifo, fs::read(encrypted).unwrap());
+    let payload = fs::read(encrypted).unwrap();
+    let result = if unlink_after_open {
+        run_one_writer_fifo_unlinked(decrypt, &fifo, payload)
+    } else {
+        run_one_writer_fifo(decrypt, &fifo, payload)
+    };
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(fs::read_to_string(output).unwrap(), "single writer stream");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_legacy_stream_ciphertext_fifo_is_read_once() {
+    run_legacy_stream_ciphertext_fifo_decrypt(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_v2_feedback_legacy_stream_fifo_unlinked_after_open() {
+    run_legacy_stream_ciphertext_fifo_decrypt(true);
 }
 
 #[cfg(unix)]
@@ -338,6 +381,7 @@ fn test_v2_feedback_fifo_writer_cleanup_when_child_exits_before_open() {
         &fifo,
         b"unused ciphertext".to_vec(),
         Duration::from_millis(250),
+        false,
     );
     assert!(!output.status.success());
     assert!(

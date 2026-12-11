@@ -180,9 +180,12 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
         Err(error) => return Err(error.into()),
     };
     crate::commands::v2::reject_v2_bytes(&magic[..prefix_len])?;
+    let file_size = input_file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .map_err(|error| anyhow::anyhow!("Failed to read file metadata: {error}"))?;
     let reader = Cursor::new(&magic[..prefix_len]).chain(input_file);
     let private_key = load_stream_private_key(&key_data)?;
-    let file_size = get_stream_file_size(&cmd.input)?;
 
     print_verbose_decrypt_info_if_enabled(&cmd, file_size);
 

@@ -110,7 +110,7 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
         InputSource::EnvFile(path) => encrypt_v2_blob(
             &cipher,
             &recipients,
-            &read_v2_blob_input(fs::File::open(path)?)?,
+            &read_v2_blob_input(fs::File::open(path)?, false)?,
             cmd.output,
             cmd.raw,
             "v2 environment file",
@@ -118,7 +118,7 @@ fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult
         InputSource::Stdin => encrypt_v2_blob(
             &cipher,
             &recipients,
-            &read_v2_blob_input(io::stdin().lock())?,
+            &read_v2_blob_input(io::stdin().lock(), true)?,
             cmd.output,
             cmd.raw,
             "v2 stdin data",
@@ -158,7 +158,7 @@ fn v2_recipients(
     Ok(recipients)
 }
 
-fn read_v2_blob_input(reader: impl Read) -> anyhow::Result<Vec<u8>> {
+fn read_v2_blob_input(reader: impl Read, require_nonempty: bool) -> anyhow::Result<Vec<u8>> {
     let limit = fluxencrypt::v2::MAX_BLOB_BYTES;
     let mut plaintext = Vec::new();
     reader
@@ -167,7 +167,7 @@ fn read_v2_blob_input(reader: impl Read) -> anyhow::Result<Vec<u8>> {
     if plaintext.len() > limit {
         anyhow::bail!("V2 blob plaintext exceeds {limit} bytes");
     }
-    if plaintext.is_empty() {
+    if require_nonempty && plaintext.is_empty() {
         anyhow::bail!("No input data provided");
     }
     Ok(plaintext)
