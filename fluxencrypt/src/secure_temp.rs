@@ -89,6 +89,8 @@ pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempF
 }
 
 #[cfg(target_os = "macos")]
+// macOS ACL inspection needs audited Libc calls before any secret is written.
+#[allow(unsafe_code)]
 mod macos;
 
 /// Number of distinct principals to grant access to a private temporary file.
