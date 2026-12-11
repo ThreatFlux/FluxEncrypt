@@ -4,7 +4,8 @@
 
 use assert_cmd::Command;
 use std::fs;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 // S-1-5-32-545 (BUILTIN\Users), encoded as a Windows SID.
@@ -21,6 +22,17 @@ fn v2_keys(directory: &Path) {
         .args(["--name", "recipient"])
         .assert()
         .success();
+}
+
+fn long_destination(parent: &Path, name: &str) -> PathBuf {
+    let mut directory = parent.to_path_buf();
+    for _ in 0..4 {
+        directory.push("long-path-segment".repeat(5));
+    }
+    fs::create_dir_all(&directory).unwrap();
+    let destination = directory.join(name);
+    assert!(destination.as_os_str().encode_wide().count() > 260);
+    destination
 }
 
 #[cfg(windows)]
@@ -264,7 +276,7 @@ fn test_v2_feedback_base64_plaintext_output_has_private_acl() {
         .arg(&encrypted)
         .assert()
         .success();
-    let output = dir.path().join("plaintext.txt");
+    let output = long_destination(dir.path(), "plaintext.txt");
     cli()
         .args(["decrypt", "--key"])
         .arg(dir.path().join("recipient.fek"))
@@ -296,7 +308,7 @@ fn test_v2_feedback_binary_plaintext_output_has_private_acl() {
         .arg(&encrypted)
         .assert()
         .success();
-    let output = dir.path().join("plaintext.txt");
+    let output = long_destination(dir.path(), "plaintext.txt");
     cli()
         .args(["decrypt", "--key"])
         .arg(dir.path().join("recipient.fek"))
