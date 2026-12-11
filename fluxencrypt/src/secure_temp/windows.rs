@@ -312,16 +312,21 @@ impl FileAcl {
             .checked_add(descriptor_len)
             .ok_or_else(invalid_acl)?;
         let acl_len = self.info.AclBytesInUse as usize;
-        let acl_end = acl_start.checked_add(acl_len).ok_or_else(invalid_acl)?;
+        // GetAclInformation reports used and free bytes for the validated ACL.
+        // Bound the entire allocation before exposing its used portion.
+        let allocated_len = acl_len
+            .checked_add(self.info.AclBytesFree as usize)
+            .ok_or_else(invalid_acl)?;
+        let acl_end = acl_start
+            .checked_add(allocated_len)
+            .ok_or_else(invalid_acl)?;
         if acl_len < size_of::<ACL>() || acl_start < descriptor_start || acl_end > descriptor_end {
             return Err(invalid_acl());
         }
-        // SAFETY: The complete ACL header lies within the descriptor range.
-        if acl_len > unsafe { (*self.dacl).AclSize as usize } {
-            return Err(invalid_acl());
-        }
         // SAFETY: The ACL used bytes are within the live self-relative
-        // descriptor, checked immediately above.
+        // descriptor, checked immediately above. IsValidAcl validates the
+        // header's size and ACE layout before GetAclInformation reports these
+        // lengths.
         Ok(unsafe { std::slice::from_raw_parts(self.dacl.cast::<u8>(), acl_len) })
     }
 }
