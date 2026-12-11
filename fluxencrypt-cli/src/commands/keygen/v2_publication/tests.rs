@@ -167,23 +167,6 @@ fn same_basename_is_locked_across_distinct_handles() {
 }
 
 #[test]
-fn different_basenames_have_independent_locks() {
-    let directory = tempfile::tempdir().unwrap();
-    let first_path = directory.path().join("first.pub");
-    let second_path = directory.path().join("second.pub");
-    let first = lock_keygen_basename(&first_path).unwrap();
-    let second = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(keygen_lock_path(&second_path).unwrap())
-        .unwrap();
-    second.try_lock().unwrap();
-    drop(first);
-}
-
-#[test]
 fn long_public_basename_has_a_bounded_lock_filename() {
     let directory = tempfile::tempdir().unwrap();
     let name = "x".repeat(246);
@@ -297,9 +280,18 @@ fn forced_rotation_failure_keeps_previous_pair() {
             private: &private,
             existing,
         },
-        |_, _, _| Err(io::Error::other("injected private publication failure")),
+        |_, _, _| {
+            assert_eq!(
+                std::fs::read(&public).unwrap(),
+                next.public_key().to_bytes()
+            );
+            Err(io::Error::other("injected private publication failure"))
+        },
     );
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "injected private publication failure"
+    );
     assert_eq!(std::fs::read(&public).unwrap(), prior_public);
     assert_eq!(std::fs::read(&private).unwrap(), prior_private);
 }

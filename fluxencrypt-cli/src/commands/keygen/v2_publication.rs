@@ -17,7 +17,9 @@ use windows::copy_windows_dacl;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(super) use unix::lock_keygen_basename;
+pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
+    unix::lock_keygen_basename(public_path)
+}
 
 // Existing public bundles are only a few KiB. Reject ordinary special-file
 // paths and bound copies of preexisting files to avoid unbounded disk use.
@@ -305,6 +307,8 @@ fn rollback_public(path: &Path, backup: Option<NamedTempFile>) -> io::Result<()>
 
 #[cfg(unix)]
 mod access;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]

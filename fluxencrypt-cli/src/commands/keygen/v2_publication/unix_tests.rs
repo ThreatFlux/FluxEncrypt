@@ -5,7 +5,8 @@ fn run_lock_test_in_child(test_name: &str, marker: &str, directory: &Path) {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let test_binary = std::fs::canonicalize(std::env::args_os().next().unwrap()).unwrap();
+    let mut child = Command::new(test_binary)
         .arg("--exact")
         .arg(test_name)
         .arg("--nocapture")
@@ -105,12 +106,13 @@ fn fifo_lock_path_is_rejected_without_blocking() {
     const MARKER: &str = "FLUXENCRYPT_TEST_FIFO_LOCK";
     if std::env::var_os(MARKER).is_some() {
         let _lock = lock_keygen_basename(Path::new("ordinary.pub")).unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            Path::new(".fluxencrypt-keygen-locks-v2/fifo.pub"),
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(".fluxencrypt-keygen-locks-v2/fifo.pub")
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(lock_keygen_basename(Path::new("fifo.pub")).is_err());
         fs::write("fifo-test-ran", b"ok").unwrap();
         return;
