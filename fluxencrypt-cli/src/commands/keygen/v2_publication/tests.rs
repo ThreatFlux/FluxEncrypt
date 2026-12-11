@@ -156,7 +156,7 @@ fn same_basename_is_locked_across_distinct_handles() {
     let second = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(public.with_file_name(lock_filename(public.file_name().unwrap())))
+        .open(keygen_lock_path(&public).unwrap())
         .unwrap();
     assert!(matches!(
         second.try_lock(),
@@ -164,6 +164,23 @@ fn same_basename_is_locked_across_distinct_handles() {
     ));
     drop(first);
     second.try_lock().unwrap();
+}
+
+#[test]
+fn different_basenames_have_independent_locks() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("first.pub");
+    let second_path = directory.path().join("second.pub");
+    let first = lock_keygen_basename(&first_path).unwrap();
+    let second = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(keygen_lock_path(&second_path).unwrap())
+        .unwrap();
+    second.try_lock().unwrap();
+    drop(first);
 }
 
 #[test]
@@ -176,15 +193,50 @@ fn long_public_basename_has_a_bounded_lock_filename() {
         fluxencrypt::publication_path(&directory.path().join(format!("{name}.fek"))).unwrap();
     fs::write(&public, b"existing public").unwrap();
     fs::write(&private, b"existing private").unwrap();
-    assert!(lock_filename(public.file_name().unwrap()).len() < 255);
+    assert_eq!(
+        keygen_lock_path(&public).unwrap().file_name(),
+        public.file_name()
+    );
     let lock = lock_keygen_basename(&public).unwrap();
     drop(lock);
+}
 
-    #[cfg(any(windows, target_os = "macos"))]
-    assert_eq!(
-        lock_filename(std::ffi::OsStr::new("Recipient.pub")),
-        lock_filename(std::ffi::OsStr::new("recipient.pub"))
-    );
+#[cfg(windows)]
+#[test]
+fn windows_case_aliases_share_keygen_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("Recipient.pub");
+    let first = lock_keygen_basename(&first_path).unwrap();
+    let second_path = directory.path().join("recipient.pub");
+    let second = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(keygen_lock_path(&second_path).unwrap())
+        .unwrap();
+    assert!(matches!(
+        second.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_normalization_aliases_share_keygen_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("recipient-\u{e9}.pub");
+    let first = lock_keygen_basename(&first_path).unwrap();
+    let second_path = directory.path().join("recipient-e\u{301}.pub");
+    let second = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(keygen_lock_path(&second_path).unwrap())
+        .unwrap();
+    assert!(matches!(
+        second.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
 }
 
 #[test]

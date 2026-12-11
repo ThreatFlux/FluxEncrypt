@@ -858,7 +858,6 @@ dependencies = [
  "log",
  "predicates",
  "rayon",
- "ring",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,9 +1,6 @@
 //! Serialized, staged publication of v2 recipient key pairs.
 
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxencrypt::RecipientKeyPair;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -68,10 +65,7 @@ fn validate_public_source(source: &File) -> io::Result<u64> {
 /// The persistent lock file keeps the inode stable for other CLI processes.
 /// Closing the returned handle releases the OS lock, including on early error.
 pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
-    let name = public_path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing key basename"))?;
-    let lock_path = public_path.with_file_name(lock_filename(name));
+    let lock_path = keygen_lock_path(public_path)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -82,19 +76,30 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-fn lock_filename(name: &std::ffi::OsStr) -> String {
-    // Case variants can name the same file on common Windows and macOS volumes.
-    // A collision here only serializes unrelated key generation; it cannot
-    // allow two writers of the same key pair through different locks.
-    #[cfg(any(windows, target_os = "macos"))]
-    let identity = name.to_string_lossy().to_lowercase().into_bytes();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let identity = name.as_encoded_bytes().to_vec();
-    let digest = ring::digest::digest(&ring::digest::SHA256, &identity);
-    format!(
-        ".fluxencrypt-keygen-{}.lock",
-        URL_SAFE_NO_PAD.encode(digest.as_ref())
-    )
+fn keygen_lock_path(public_path: &Path) -> io::Result<std::path::PathBuf> {
+    let name = public_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing key basename"))?;
+    // The lock uses the public basename as a component on the same volume.
+    // Filesystem case and Unicode name equivalence then match the public key,
+    // and the component is no longer than a valid public-key filename.
+    let directory = public_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".fluxencrypt-keygen-locks");
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "keygen lock directory must be a real directory",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    fluxencrypt::publication_path(&directory.join(name))
 }
 
 pub(super) fn write_v2_keypair(
