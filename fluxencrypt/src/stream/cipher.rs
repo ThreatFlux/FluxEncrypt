@@ -176,33 +176,31 @@ impl StreamCipher {
     /// Returns Some(size) if successful, None if end of stream
     fn read_chunk_size<R: Read>(&self, input: &mut R) -> Result<Option<usize>> {
         let mut size_buffer = [0u8; 4];
-        match input.read_exact(&mut size_buffer) {
-            Ok(()) => {
-                let chunk_size = u32::from_be_bytes(size_buffer) as usize;
-
-                let max_chunk_size = self
-                    .config
-                    .memory_limit_mb
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| FluxError::config("Memory limit is too large"))?;
-
-                if chunk_size == 0 || chunk_size > max_chunk_size {
-                    return Err(FluxError::invalid_input(format!(
-                        "Invalid encrypted chunk size: {} bytes (allowed range: 1..={})",
-                        chunk_size, max_chunk_size
-                    )));
-                }
-
-                Ok(Some(chunk_size))
-            }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Ok(None) // End of stream
-                } else {
-                    Err(FluxError::from(e))
-                }
+        loop {
+            match input.read(&mut size_buffer[..1]) {
+                Ok(0) => return Ok(None), // Clean end of stream at a frame boundary
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
             }
         }
+        input.read_exact(&mut size_buffer[1..])?;
+
+        let chunk_size = u32::from_be_bytes(size_buffer) as usize;
+        let max_chunk_size = self
+            .config
+            .memory_limit_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| FluxError::config("Memory limit is too large"))?;
+
+        if chunk_size == 0 || chunk_size > max_chunk_size {
+            return Err(FluxError::invalid_input(format!(
+                "Invalid encrypted chunk size: {} bytes (allowed range: 1..={})",
+                chunk_size, max_chunk_size
+            )));
+        }
+
+        Ok(Some(chunk_size))
     }
 
     /// Read encrypted chunk data from input stream
@@ -377,6 +375,47 @@ mod tests {
         let result = cipher.encrypt_stream(keypair.public_key(), input, output, None);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), 13); // "Hello, world!" is 13 bytes
+    }
+
+    #[test]
+    fn test_decrypt_stream_rejects_partial_next_frame_prefix() {
+        let keypair = KeyPair::generate(2048).unwrap();
+        let cipher = StreamCipher::default();
+        let plaintext = b"Hello, world!";
+        let mut encrypted = Vec::new();
+        cipher
+            .encrypt_stream(keypair.public_key(), &plaintext[..], &mut encrypted, None)
+            .unwrap();
+
+        let mut decrypted = Vec::new();
+        cipher
+            .decrypt_stream(
+                keypair.private_key(),
+                encrypted.as_slice(),
+                &mut decrypted,
+                None,
+            )
+            .unwrap();
+        assert_eq!(decrypted, plaintext);
+
+        for prefix_len in 1..4 {
+            let mut truncated = encrypted.clone();
+            truncated.extend_from_slice(&[0, 0, 0][..prefix_len]);
+            let mut decrypted = Vec::new();
+            let error = cipher
+                .decrypt_stream(
+                    keypair.private_key(),
+                    truncated.as_slice(),
+                    &mut decrypted,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&error, FluxError::IoError { source } if source.kind() == std::io::ErrorKind::UnexpectedEof),
+                "{prefix_len}-byte prefix should fail: {error}"
+            );
+            assert_eq!(decrypted, plaintext);
+        }
     }
 
     #[test]
