@@ -1,11 +1,13 @@
-//! Receiver interoperability against the HPKE working group's public test vectors.
+//! Receiver interoperability against pinned HPKE working-group, RFC, and independent vectors.
 #![cfg(feature = "serde")]
 
 use hpke::{
     Deserializable, OpModeR, Serializable,
-    aead::{Aead, AesGcm256},
-    kdf::{HkdfSha384, Kdf, KdfShake128},
-    kem::{Kem, MlKem768P256, MlKem1024, MlKem1024P384},
+    aead::{Aead, AesGcm128, AesGcm256},
+    kdf::{HkdfSha256, HkdfSha384, Kdf, KdfShake128},
+    kem::{
+        DhP256HkdfSha256, DhP384HkdfSha384, Kem, MlKem768, MlKem768P256, MlKem1024, MlKem1024P384,
+    },
     setup_receiver,
 };
 use serde::Deserialize;
@@ -32,11 +34,11 @@ struct Record<'a> {
     pt: &'a str,
 }
 
-fn check_receiver<K: Kem, D: Kdf>(fixture: &str) {
-    let vector: Vector<'_> = serde_json::from_str(fixture).expect("published HPKE vector");
+fn check_receiver<K: Kem, D: Kdf, A: Aead>(fixture: &str) {
+    let vector: Vector<'_> = serde_json::from_str(fixture).expect("pinned external HPKE vector");
     assert_eq!(vector.kem_id, K::KEM_ID);
     assert_eq!(vector.kdf_id, D::KDF_ID);
-    assert_eq!(vector.aead_id, AesGcm256::AEAD_ID);
+    assert_eq!(vector.aead_id, A::AEAD_ID);
 
     let (private, public) = K::derive_keypair(&hex::decode(vector.recipient_seed).unwrap());
     assert_eq!(
@@ -46,7 +48,7 @@ fn check_receiver<K: Kem, D: Kdf>(fixture: &str) {
     let encapsulation = K::EncappedKey::from_bytes(&hex::decode(vector.enc).unwrap()).unwrap();
     let info = hex::decode(vector.info).unwrap();
     let mut receiver =
-        setup_receiver::<AesGcm256, D, K>(&OpModeR::Base, &private, &encapsulation, &info).unwrap();
+        setup_receiver::<A, D, K>(&OpModeR::Base, &private, &encapsulation, &info).unwrap();
 
     assert_eq!(vector.encryptions.len(), 2);
     for record in &vector.encryptions {
@@ -59,7 +61,7 @@ fn check_receiver<K: Kem, D: Kdf>(fixture: &str) {
         assert_eq!(plaintext, hex::decode(record.pt).unwrap());
     }
 
-    let mut wrong_context = setup_receiver::<AesGcm256, D, K>(
+    let mut wrong_context = setup_receiver::<A, D, K>(
         &OpModeR::Base,
         &private,
         &encapsulation,
@@ -79,15 +81,43 @@ fn check_receiver<K: Kem, D: Kdf>(fixture: &str) {
 
 #[test]
 fn mlkem768_p256_opens_the_published_aes256_gcm_vector() {
-    check_receiver::<MlKem768P256, KdfShake128>(include_str!("fixtures/hpke-mlkem768-p256.json"));
+    check_receiver::<MlKem768P256, KdfShake128, AesGcm256>(include_str!(
+        "fixtures/hpke-mlkem768-p256.json"
+    ));
 }
 
 #[test]
 fn mlkem1024_p384_opens_the_published_aes256_gcm_vector() {
-    check_receiver::<MlKem1024P384, HkdfSha384>(include_str!("fixtures/hpke-mlkem1024-p384.json"));
+    check_receiver::<MlKem1024P384, HkdfSha384, AesGcm256>(include_str!(
+        "fixtures/hpke-mlkem1024-p384.json"
+    ));
 }
 
 #[test]
 fn mlkem1024_opens_the_published_aes256_gcm_vector() {
-    check_receiver::<MlKem1024, HkdfSha384>(include_str!("fixtures/hpke-mlkem1024.json"));
+    check_receiver::<MlKem1024, HkdfSha384, AesGcm256>(include_str!(
+        "fixtures/hpke-mlkem1024.json"
+    ));
+}
+
+#[test]
+fn p256_opens_the_rfc9180_aes256_gcm_vector() {
+    // https://github.com/cfrg/draft-irtf-cfrg-hpke/blob/5f503c564da00b0687b3de75f1dfbdfc4079ad31/test-vectors.json
+    check_receiver::<DhP256HkdfSha256, HkdfSha256, AesGcm256>(include_str!(
+        "fixtures/hpke-p256.json"
+    ));
+}
+
+#[test]
+fn p384_opens_the_independent_aes256_gcm_vector() {
+    // https://github.com/nervosys/IronCrypto/blob/4c031c34e814ec2a834b3b471a191438c75b8985/testvectors/hpke-p384.json
+    check_receiver::<DhP384HkdfSha384, HkdfSha384, AesGcm256>(include_str!(
+        "fixtures/hpke-p384.json"
+    ));
+}
+
+#[test]
+fn mlkem768_opens_the_published_aes128_gcm_vector() {
+    // https://github.com/hpkewg/hpke-pq/blob/6433c8fce0b8b749dfc86c1095081a88698ccfab/test-vectors.json
+    check_receiver::<MlKem768, HkdfSha256, AesGcm128>(include_str!("fixtures/hpke-mlkem768.json"));
 }
