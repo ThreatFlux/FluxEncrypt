@@ -156,7 +156,7 @@ fn same_basename_is_locked_across_distinct_handles() {
     let second = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(directory.path().join(".recipient.pub.lock"))
+        .open(public.with_file_name(lock_filename(public.file_name().unwrap())))
         .unwrap();
     assert!(matches!(
         second.try_lock(),
@@ -164,6 +164,27 @@ fn same_basename_is_locked_across_distinct_handles() {
     ));
     drop(first);
     second.try_lock().unwrap();
+}
+
+#[test]
+fn long_public_basename_has_a_bounded_lock_filename() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "x".repeat(246);
+    let public =
+        fluxencrypt::publication_path(&directory.path().join(format!("{name}.pub"))).unwrap();
+    let private =
+        fluxencrypt::publication_path(&directory.path().join(format!("{name}.fek"))).unwrap();
+    fs::write(&public, b"existing public").unwrap();
+    fs::write(&private, b"existing private").unwrap();
+    assert!(lock_filename(public.file_name().unwrap()).len() < 255);
+    let lock = lock_keygen_basename(&public).unwrap();
+    drop(lock);
+
+    #[cfg(any(windows, target_os = "macos"))]
+    assert_eq!(
+        lock_filename(std::ffi::OsStr::new("Recipient.pub")),
+        lock_filename(std::ffi::OsStr::new("recipient.pub"))
+    );
 }
 
 #[test]

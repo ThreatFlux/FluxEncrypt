@@ -1,6 +1,9 @@
 //! Serialized, staged publication of v2 recipient key pairs.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use fluxencrypt::RecipientKeyPair;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -68,10 +71,7 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     let name = public_path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing key basename"))?;
-    let mut lock_name = std::ffi::OsString::from(".");
-    lock_name.push(name);
-    lock_name.push(".lock");
-    let lock_path = public_path.with_file_name(lock_name);
+    let lock_path = public_path.with_file_name(lock_filename(name));
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -80,6 +80,21 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
         .open(lock_path)?;
     lock.lock()?;
     Ok(lock)
+}
+
+fn lock_filename(name: &std::ffi::OsStr) -> String {
+    // Case variants can name the same file on common Windows and macOS volumes.
+    // A collision here only serializes unrelated key generation; it cannot
+    // allow two writers of the same key pair through different locks.
+    #[cfg(any(windows, target_os = "macos"))]
+    let identity = name.to_string_lossy().to_lowercase().into_bytes();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let identity = name.as_encoded_bytes().to_vec();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &identity);
+    format!(
+        ".fluxencrypt-keygen-{}.lock",
+        URL_SAFE_NO_PAD.encode(digest.as_ref())
+    )
 }
 
 pub(super) fn write_v2_keypair(
