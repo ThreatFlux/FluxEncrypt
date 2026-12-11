@@ -59,6 +59,16 @@ must reject v2 rather than silently write an unprotected key. Public bundles
 must be authenticated by the application before encryption; a substituted
 recipient bundle redirects future ciphertexts to the substitute key.
 
+The CLI serializes v2 key generation for one basename and stages both bundles
+before publication. An ordinary second-file publication error triggers an
+attempt to restore the previous public bundle. A forced rotation still changes
+two separate filenames:
+a reader during publication, or a crash between the two renames, can observe a
+mismatched pair. Stop readers during rotation, back up the old pair, and verify
+that the new public bundle matches the private bundle before distribution. The
+hidden per-basename lock file remains in the output directory so later CLI
+processes lock the same file.
+
 ## Envelope header
 
 An encrypted segment starts with:
