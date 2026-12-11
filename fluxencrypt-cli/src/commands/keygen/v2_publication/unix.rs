@@ -3,14 +3,15 @@
 
 use rustix::fs::{self, Gid, Mode, OFlags, RawMode};
 use rustix::io::Errno;
-use rustix::process::geteuid;
+use rustix::process::{getegid, geteuid, getgroups};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::Duration;
 
-const LOCK_DIRECTORY: &str = ".fluxencrypt-keygen-locks";
+// The earlier unpublished head used a non-shareable directory under umask 022.
+const LOCK_DIRECTORY: &str = ".fluxencrypt-keygen-locks-v2";
 
 pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     let name = public_path
@@ -23,32 +24,48 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     let parent_fd = fs::openat(
         fs::CWD,
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        parent_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     let parent_stat = fs::fstat(&parent_fd)?;
     let (directory_mode, file_mode, group_access) = desired_modes(parent_stat.st_mode as u32);
-    let directory = open_lock_directory(&parent_fd, &parent_stat, directory_mode, group_access)?;
-    let lock = open_lock_file(
-        &directory,
-        name,
-        parent_stat.st_gid as u32,
-        file_mode,
-        group_access,
-    )?;
+    let parent_group = Gid::from_raw(parent_stat.st_gid as _);
+    let can_assign_group =
+        geteuid().is_root() || parent_group == getegid() || getgroups()?.contains(&parent_group);
+    let other_access = parent_stat.st_mode as u32 & 0o003 == 0o003;
+    if group_access && !can_assign_group && !other_access {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot preserve the output directory group for keygen locks",
+        ));
+    }
+    let group = (group_access && can_assign_group).then_some(parent_group);
+    let directory = open_lock_directory(&parent_fd, directory_mode, group)?;
+    let lock = open_lock_file(&directory, name, file_mode, group)?;
     lock.lock()?;
     Ok(lock)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_open_flags() -> OFlags {
+    OFlags::PATH
+}
+
+#[cfg(target_os = "macos")]
+fn parent_open_flags() -> OFlags {
+    OFlags::from_bits_retain(libc::O_EXEC as _)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn parent_open_flags() -> OFlags {
+    OFlags::RDONLY
 }
 
 fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
     let group_access = parent_mode & 0o030 == 0o030;
     let other_access = parent_mode & 0o003 == 0o003;
     let directory = 0o700
-        | if group_access || other_access {
-            0o070
-        } else {
-            0
-        }
+        | if group_access { 0o070 } else { 0 }
         | if group_access { 0o2000 } else { 0 }
         | if other_access { 0o007 } else { 0 }
         | if group_access || other_access {
@@ -56,13 +73,7 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
         } else {
             0
         };
-    let file = 0o600
-        | if group_access || other_access {
-            0o060
-        } else {
-            0
-        }
-        | if other_access { 0o006 } else { 0 };
+    let file = 0o600 | if group_access { 0o060 } else { 0 } | if other_access { 0o006 } else { 0 };
     (
         Mode::from_raw_mode(directory as RawMode),
         Mode::from_raw_mode(file as RawMode),
@@ -70,12 +81,7 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
     )
 }
 
-fn open_lock_directory(
-    parent: &OwnedFd,
-    parent_stat: &fs::Stat,
-    desired: Mode,
-    group_access: bool,
-) -> io::Result<OwnedFd> {
+fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> io::Result<OwnedFd> {
     match fs::mkdirat(parent, LOCK_DIRECTORY, desired) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
@@ -88,7 +94,6 @@ fn open_lock_directory(
             Mode::empty(),
         )
     })?;
-    let group = group_access.then(|| Gid::from_raw(parent_stat.st_gid as _));
     repair_or_wait(&directory, desired, group, "directory")?;
     Ok(directory)
 }
@@ -96,9 +101,8 @@ fn open_lock_directory(
 fn open_lock_file(
     directory: &OwnedFd,
     name: &std::ffi::OsStr,
-    parent_gid: u32,
     desired: Mode,
-    group_access: bool,
+    group: Option<Gid>,
 ) -> io::Result<File> {
     let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match fs::openat(
@@ -119,7 +123,6 @@ fn open_lock_file(
             "keygen lock must be a regular file with one link",
         ));
     }
-    let group = group_access.then(|| Gid::from_raw(parent_gid as _));
     repair_or_wait(&file, desired, group, "file")?;
     Ok(file)
 }
@@ -148,15 +151,14 @@ fn repair_or_wait<Fd: AsFd>(
         let stat = fs::fstat(fd)?;
         let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
         let current = stat.st_mode as u32 & 0o7777;
-        if !needs_group && current & required == required {
+        if !needs_group && current == required {
             return Ok(());
         }
         if stat.st_uid == geteuid().as_raw() {
             if needs_group {
                 fs::fchown(fd, None, group)?;
             }
-            let current = fs::fstat(fd)?.st_mode as u32 & 0o7777;
-            fs::fchmod(fd, Mode::from_raw_mode((current | required) as RawMode))?;
+            fs::fchmod(fd, desired)?;
             return Ok(());
         }
         if attempt < 99 {
@@ -167,4 +169,50 @@ fn repair_or_wait<Fd: AsFd>(
         io::ErrorKind::PermissionDenied,
         format!("keygen lock {kind} needs owner permission repair"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn asymmetric_parent_does_not_grant_its_group_write_access() {
+        let (directory, file, group_access) = desired_modes(0o713);
+        assert!(!group_access);
+        assert_eq!(directory.as_raw_mode() as u32 & 0o070, 0);
+        assert_eq!(file.as_raw_mode() as u32 & 0o060, 0);
+    }
+
+    #[test]
+    fn owner_repairs_overpermissive_lock_objects() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let public = directory.path().join("recipient.pub");
+        drop(lock_keygen_basename(&public).unwrap());
+        let lock_dir = directory.path().join(LOCK_DIRECTORY);
+        let lock_file = lock_dir.join("recipient.pub");
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&lock_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        drop(lock_keygen_basename(&public).unwrap());
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&lock_dir), 0o700);
+        assert_eq!(mode(&lock_file), 0o600);
+    }
+
+    #[test]
+    fn obsolete_lock_directory_is_left_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join(".fluxencrypt-keygen-locks");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o2755)).unwrap();
+        let public = directory.path().join("recipient.pub");
+        drop(lock_keygen_basename(&public).unwrap());
+        assert_eq!(
+            std::fs::metadata(&old).unwrap().permissions().mode() & 0o7777,
+            0o2755
+        );
+        assert!(directory.path().join(LOCK_DIRECTORY).is_dir());
+    }
 }

@@ -118,7 +118,7 @@ fn keygen_lock_path(public_path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(public_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(".fluxencrypt-keygen-locks")
+        .join(".fluxencrypt-keygen-locks-v2")
         .join(name))
 }
 
