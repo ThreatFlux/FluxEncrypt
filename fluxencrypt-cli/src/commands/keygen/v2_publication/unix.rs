@@ -1,11 +1,15 @@
 //! Directory-handle keygen locks preserve filesystem basename aliases and
 //! avoid appending a lock path to an otherwise valid near-limit destination.
 
-use rustix::fs::{self, Gid, Mode, OFlags, RawMode};
+#[cfg(target_os = "macos")]
+use rustix::fs::FileType;
+use rustix::fs::{self, AtFlags, Gid, Mode, OFlags, RawMode};
 use rustix::io::Errno;
 use rustix::process::{getegid, geteuid, getgroups};
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::Duration;
@@ -61,13 +65,36 @@ fn parent_open_flags() -> OFlags {
     OFlags::RDONLY
 }
 
+#[cfg(target_os = "linux")]
+fn directory_open_flags() -> OFlags {
+    OFlags::PATH
+}
+
+#[cfg(target_os = "macos")]
+fn directory_open_flags() -> OFlags {
+    OFlags::from_bits_retain(libc::O_EXEC as _)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn directory_open_flags() -> OFlags {
+    OFlags::RDONLY
+}
+
 fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
     let group_access = parent_mode & 0o030 == 0o030;
     let other_access = parent_mode & 0o003 == 0o003;
     let directory = 0o700
-        | if group_access { 0o070 } else { 0 }
+        | if group_access {
+            0o030 | (parent_mode & 0o040)
+        } else {
+            0
+        }
         | if group_access { 0o2000 } else { 0 }
-        | if other_access { 0o007 } else { 0 }
+        | if other_access {
+            0o003 | (parent_mode & 0o004)
+        } else {
+            0
+        }
         | if group_access || other_access {
             0o1000
         } else {
@@ -86,16 +113,110 @@ fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> i
         Ok(()) | Err(Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
     }
-    let directory = retry_access(|| {
+    let open = || {
         fs::openat(
             parent,
             LOCK_DIRECTORY,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            directory_open_flags() | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-    })?;
-    repair_or_wait(&directory, desired, group, "directory")?;
+    };
+    let directory = match open() {
+        Ok(directory) => directory,
+        Err(Errno::ACCESS | Errno::PERM) => {
+            // On macOS O_SEARCH cannot open an owner-created mode-000 directory.
+            // Recover its owner access without changing the process-wide umask.
+            #[cfg(target_os = "macos")]
+            {
+                let stat = fs::statat(parent, LOCK_DIRECTORY, AtFlags::SYMLINK_NOFOLLOW)?;
+                if stat.st_uid == geteuid().as_raw() {
+                    bootstrap_macos_directory(parent)?;
+                }
+            }
+            retry_access(open)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let stat = fs::fstat(&directory)?;
+    let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
+    if stat.st_mode as u32 & 0o7777 != desired.as_raw_mode() as u32 || needs_group {
+        if stat.st_uid == geteuid().as_raw() {
+            let repair = || {
+                fs::openat(
+                    parent,
+                    LOCK_DIRECTORY,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            };
+            let writable = match repair() {
+                Ok(writable) => writable,
+                Err(Errno::ACCESS | Errno::PERM) => {
+                    bootstrap_directory_owner_access(parent, &directory)?;
+                    retry_access(repair)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let writable_stat = fs::fstat(&writable)?;
+            if (writable_stat.st_dev, writable_stat.st_ino) != (stat.st_dev, stat.st_ino) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "keygen lock directory changed during permission repair",
+                ));
+            }
+            repair_or_wait(&writable, desired, group, "directory")?;
+        } else {
+            repair_or_wait(&directory, desired, group, "directory")?;
+        }
+    }
     Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn bootstrap_directory_owner_access(_parent: &OwnedFd, directory: &OwnedFd) -> io::Result<()> {
+    // /proc/self/fd resolves this pinned O_PATH handle. A parent entry cannot be
+    // swapped to redirect the chmod while a shared output directory is in use.
+    let pinned = format!("/proc/self/fd/{}", directory.as_raw_fd());
+    fs::chmodat(
+        fs::CWD,
+        pinned.as_str(),
+        Mode::from_raw_mode(0o700),
+        AtFlags::empty(),
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn bootstrap_directory_owner_access(parent: &OwnedFd, _directory: &OwnedFd) -> io::Result<()> {
+    bootstrap_macos_directory(parent)
+}
+
+#[cfg(target_os = "macos")]
+fn bootstrap_macos_directory(parent: &OwnedFd) -> io::Result<()> {
+    let stat = fs::statat(parent, LOCK_DIRECTORY, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode as RawMode) != FileType::Directory
+        || stat.st_uid != geteuid().as_raw()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "keygen lock directory needs owner permission repair",
+        ));
+    }
+    fs::chmodat(
+        parent,
+        LOCK_DIRECTORY,
+        Mode::from_raw_mode(0o700),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn bootstrap_directory_owner_access(_parent: &OwnedFd, _directory: &OwnedFd) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "keygen lock directory needs owner permission repair",
+    ))
 }
 
 fn open_lock_file(
@@ -182,6 +303,47 @@ mod tests {
         assert!(!group_access);
         assert_eq!(directory.as_raw_mode() as u32 & 0o070, 0);
         assert_eq!(file.as_raw_mode() as u32 & 0o060, 0);
+    }
+
+    #[test]
+    fn readless_shared_parent_does_not_expose_lock_basenames() {
+        let (directory, file, group_access) = desired_modes(0o733);
+        assert!(group_access);
+        assert_eq!(directory.as_raw_mode() as u32, 0o3733);
+        assert_eq!(file.as_raw_mode() as u32, 0o666);
+
+        let output = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(0o733)).unwrap();
+        let public = output.path().join("recipient.pub");
+        drop(lock_keygen_basename(&public).unwrap());
+        let lock_dir = output.path().join(LOCK_DIRECTORY);
+        assert_eq!(
+            std::fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o7777,
+            0o3733
+        );
+        assert_eq!(
+            std::fs::metadata(lock_dir.join("recipient.pub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o666
+        );
+    }
+
+    #[test]
+    fn owner_recovers_zero_mode_lock_directory_without_changing_umask() {
+        let output = tempfile::tempdir().unwrap();
+        let lock_dir = output.path().join(LOCK_DIRECTORY);
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0)).unwrap();
+
+        drop(lock_keygen_basename(&output.path().join("recipient.pub")).unwrap());
+        assert_eq!(
+            std::fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(lock_dir.join("recipient.pub").is_file());
     }
 
     #[test]
