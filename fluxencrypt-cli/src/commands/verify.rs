@@ -6,7 +6,7 @@ use clap::Args;
 use colored::*;
 use fluxencrypt::{cryptum, keys::parsing::KeyParser};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::time::Instant;
 
 #[derive(Args)]
@@ -29,7 +29,7 @@ pub struct VerifyCommand {
 }
 
 pub fn execute(cmd: VerifyCommand) -> CommandResult {
-    let mut file = fs::File::open(&cmd.file)?;
+    let mut file = BufReader::new(fs::File::open(&cmd.file)?);
     let prefix = read_dispatch_prefix(&mut file)?;
     let is_raw_v2 = prefix.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC);
     let is_encoded_v2 =
@@ -68,7 +68,7 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
     Ok(())
 }
 
-fn read_dispatch_prefix(file: &mut fs::File) -> anyhow::Result<Vec<u8>> {
+fn read_dispatch_prefix(file: &mut impl Read) -> anyhow::Result<Vec<u8>> {
     let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
     let mut prefix = Vec::new();
     let mut whitespace_end = 0;
