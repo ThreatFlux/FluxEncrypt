@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_EXISTING_PUBLIC_BYTES"],"fn":["backup_public","lock_keygen_basename","persist","publish_staged","rollback_public","set_unix_public_access","stage_private","stage_public","validate_public_source","write_v2_keypair"],"mod":["access","unix"],"struct":["ExistingTargets","PublicationTargets"]};
