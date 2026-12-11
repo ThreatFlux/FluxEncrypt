@@ -52,44 +52,46 @@ fn simultaneous_nonforce_keygen_keeps_a_matching_pair() {
 
 #[test]
 fn simultaneous_forced_rotations_keep_a_matching_pair() {
-    let directory = tempfile::tempdir().unwrap();
-    let initial = Command::new(env!("CARGO_BIN_EXE_fluxencrypt-cli"))
-        .args(["keygen", "--suite", "p256", "--name", "recipient"])
-        .arg("--output-dir")
-        .arg(directory.path())
-        .output()
-        .unwrap();
-    assert!(initial.status.success(), "{initial:?}");
+    for round in 0..8 {
+        let directory = tempfile::tempdir().unwrap();
+        let initial = Command::new(env!("CARGO_BIN_EXE_fluxencrypt-cli"))
+            .args(["keygen", "--suite", "p256", "--name", "recipient"])
+            .arg("--output-dir")
+            .arg(directory.path())
+            .output()
+            .unwrap();
+        assert!(initial.status.success(), "{initial:?}");
 
-    let start = Arc::new(Barrier::new(3));
-    let workers: Vec<_> = (0..2)
-        .map(|_| {
-            let start = Arc::clone(&start);
-            let output_dir = directory.path().to_path_buf();
-            std::thread::spawn(move || {
-                start.wait();
-                Command::new(env!("CARGO_BIN_EXE_fluxencrypt-cli"))
-                    .args([
-                        "keygen",
-                        "--suite",
-                        "p256",
-                        "--name",
-                        "recipient",
-                        "--force",
-                    ])
-                    .arg("--output-dir")
-                    .arg(output_dir)
-                    .output()
-                    .unwrap()
+        let start = Arc::new(Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                let output_dir = directory.path().to_path_buf();
+                std::thread::spawn(move || {
+                    start.wait();
+                    Command::new(env!("CARGO_BIN_EXE_fluxencrypt-cli"))
+                        .args([
+                            "keygen",
+                            "--suite",
+                            "p256",
+                            "--name",
+                            "recipient",
+                            "--force",
+                        ])
+                        .arg("--output-dir")
+                        .arg(output_dir)
+                        .output()
+                        .unwrap()
+                })
             })
-        })
-        .collect();
-    start.wait();
-    for worker in workers {
-        let output = worker.join().unwrap();
-        assert!(output.status.success(), "{output:?}");
+            .collect();
+        start.wait();
+        for worker in workers {
+            let output = worker.join().unwrap();
+            assert!(output.status.success(), "round {round}: {output:?}");
+        }
+        assert_matching_pair(directory.path(), "recipient");
     }
-    assert_matching_pair(directory.path(), "recipient");
 }
 
 #[cfg(windows)]

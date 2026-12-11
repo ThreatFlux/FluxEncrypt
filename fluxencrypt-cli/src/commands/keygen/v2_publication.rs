@@ -125,8 +125,10 @@ pub(super) fn stage_private(path: &Path, bytes: &[u8]) -> io::Result<NamedTempFi
 
 fn backup_public(path: &Path) -> io::Result<NamedTempFile> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut backup = NamedTempFile::new_in(parent)?;
-    std::fs::copy(path, backup.path())?;
+    // An existing public path may contain arbitrary user data or be a symlink.
+    let mut backup = fluxencrypt::secure_tempfile_in(parent)?;
+    let mut source = File::open(path)?;
+    io::copy(&mut source, backup.as_file_mut())?;
     backup.as_file_mut().sync_all()?;
     Ok(backup)
 }
