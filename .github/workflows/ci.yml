@@ -228,6 +228,8 @@ jobs:
         grep -Eq 'test result: ok[.] 1 passed; 0 failed' sid-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib secure_temp::tests::protected_temp_handles_long_absolute_and_relative_paths -- --exact --nocapture 2>&1 | tee long-path-test.log
         grep -Eq 'test result: ok[.] 1 passed; 0 failed' long-path-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --test v2_security records::long_windows_destinations_publish_encrypted_and_authenticated_files -- --exact --nocapture 2>&1 | tee long-path-v2-test.log
+        grep -Eq 'test result: ok[.] 1 passed; 0 failed' long-path-v2-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib v2::tests::staging_regressions::stage_file_acl_excludes_inherited_users_read_before_plaintext -- --exact --nocapture 2>&1 | tee staging-acl-test.log
         grep -Eq 'test result: ok[.] 1 passed; 0 failed' staging-acl-test.log
 
