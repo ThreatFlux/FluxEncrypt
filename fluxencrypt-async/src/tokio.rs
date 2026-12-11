@@ -166,8 +166,14 @@ impl AsyncHybridCipher {
                     "Invalid encrypted chunk size: {encrypted_length} bytes (allowed range: 1..={max_chunk_size})"
                 )));
             }
-            let mut encrypted_chunk = vec![0u8; encrypted_length];
-            reader.read_exact(&mut encrypted_chunk).await?;
+            let mut encrypted_chunk = Vec::with_capacity(encrypted_length);
+            let bytes_read = (&mut reader)
+                .take(encrypted_length as u64)
+                .read_to_end(&mut encrypted_chunk)
+                .await?;
+            if bytes_read != encrypted_length {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
             let decrypted_chunk =
                 decrypt_chunk_blocking(private_key, encrypted_chunk, self).await?;
 
@@ -837,5 +843,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_async_stream_rejects_partial_frame_body() {
+        let keypair = KeyPair::generate(2048).unwrap();
+        let mut input = Vec::from(8u32.to_be_bytes());
+        input.extend_from_slice(&[1, 2, 3]);
+        let result = AsyncHybridCipher::default()
+            .decrypt_stream_async(
+                keypair.private_key(),
+                input.as_slice(),
+                tokio::io::sink(),
+                None,
+            )
+            .await;
+        assert!(result.is_err());
     }
 }
