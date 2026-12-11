@@ -200,6 +200,14 @@ async fn borrowed_transport_can_retry_after_worker_capacity_frees() {
     output_reader.read_to_end(&mut recovered).await.unwrap();
     assert_eq!(recovered, plaintext);
 
+    assert_public_stream_methods_accept_borrowed(&pair, &ciphertext, plaintext).await;
+}
+
+async fn assert_public_stream_methods_accept_borrowed(
+    pair: &RecipientKeyPair,
+    ciphertext: &[u8],
+    plaintext: &[u8],
+) {
     // The public stream methods also accept borrowed transports, without a
     // 'static lifetime requirement on the caller's connection handles.
     let cipher = AsyncV2Cipher::default();
@@ -212,7 +220,7 @@ async fn borrowed_transport_can_retry_after_worker_capacity_frees() {
             .unwrap(),
         0
     );
-    let mut source = &ciphertext[..];
+    let mut source = ciphertext;
     assert_eq!(
         cipher
             .decrypt_stream_async(pair.private_key(), &mut source, &mut sink)

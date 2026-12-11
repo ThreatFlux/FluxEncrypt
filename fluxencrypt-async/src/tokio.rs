@@ -738,37 +738,8 @@ mod tests {
         assert_eq!(tokio::fs::read(&output_path).await.unwrap(), expected);
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mode = tokio::fs::metadata(&output_path)
-                .await
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-
-            // Replacing a formerly readable destination must not retain its
-            // permissions after the authenticated plaintext is published.
-            tokio::fs::set_permissions(&output_path, std::fs::Permissions::from_mode(0o644))
-                .await
-                .unwrap();
-            AsyncFileStreamCipher::default()
-                .decrypt_legacy_unframed_file_async(
-                    &fixture.join("ciphertext.bin"),
-                    &output_path,
-                    &private,
-                )
-                .await
-                .unwrap();
-            let mode = tokio::fs::metadata(&output_path)
-                .await
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-            assert_eq!(tokio::fs::read(&output_path).await.unwrap(), expected);
-        }
+        assert_legacy_file_replacement_stays_private(&fixture, &output_path, &private, expected)
+            .await;
 
         let mut tampered = ciphertext.clone();
         *tampered.last_mut().unwrap() ^= 1;
@@ -782,6 +753,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tokio::fs::read(&output_path).await.unwrap(), b"existing");
+    }
+
+    #[cfg(unix)]
+    async fn assert_legacy_file_replacement_stays_private(
+        fixture: &Path,
+        output_path: &Path,
+        private: &PrivateKey,
+        expected: &[u8],
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = tokio::fs::metadata(output_path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Replacing a formerly readable destination must not retain its
+        // permissions after the authenticated plaintext is published.
+        tokio::fs::set_permissions(output_path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        let ciphertext_path = fixture.join("ciphertext.bin");
+        AsyncFileStreamCipher::default()
+            .decrypt_legacy_unframed_file_async(ciphertext_path.as_path(), output_path, private)
+            .await
+            .unwrap();
+        let mode = tokio::fs::metadata(output_path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(tokio::fs::read(output_path).await.unwrap(), expected);
     }
 
     #[tokio::test]
