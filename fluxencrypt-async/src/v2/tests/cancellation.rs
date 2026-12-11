@@ -151,6 +151,78 @@ async fn connected_stream_rejects_full_worker_capacity_without_deadlock() {
 }
 
 #[tokio::test]
+async fn borrowed_transport_can_retry_after_worker_capacity_frees() {
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let plaintext = b"retry the same live connection";
+    let mut ciphertext = Vec::new();
+    V2Cipher::default()
+        .encrypt_stream(
+            &[pair.public_key().clone()],
+            &plaintext[..],
+            &mut ciphertext,
+        )
+        .unwrap();
+    let (mut source_writer, mut source_reader) = tokio::io::duplex(ciphertext.len() + 1);
+    source_writer.write_all(&ciphertext).await.unwrap();
+    source_writer.shutdown().await.unwrap();
+    let (mut output_writer, mut output_reader) = tokio::io::duplex(1024);
+    let slots = Arc::new(Semaphore::new(1));
+    let held = slots.clone().acquire_owned().await.unwrap();
+    let private = pair.private_key().clone();
+    let error = run_stream_with_slots(
+        &mut source_reader,
+        &mut output_writer,
+        move |reader, writer| V2Cipher::default().decrypt_stream(&private, reader, writer),
+        slots.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, FluxError::IoError { source } if source.kind() == io::ErrorKind::WouldBlock)
+    );
+
+    drop(held);
+    let private = pair.private_key().clone();
+    let count = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_stream_with_slots(
+            &mut source_reader,
+            &mut output_writer,
+            move |reader, writer| V2Cipher::default().decrypt_stream(&private, reader, writer),
+            slots,
+        ),
+    )
+    .await
+    .expect("retry must complete using the original connection")
+    .unwrap();
+    assert_eq!(count, plaintext.len() as u64);
+    let mut recovered = Vec::new();
+    output_reader.read_to_end(&mut recovered).await.unwrap();
+    assert_eq!(recovered, plaintext);
+
+    // The public stream methods also accept borrowed transports, without a
+    // 'static lifetime requirement on the caller's connection handles.
+    let cipher = AsyncV2Cipher::default();
+    let mut empty_reader = tokio::io::empty();
+    let mut sink = tokio::io::sink();
+    assert_eq!(
+        cipher
+            .encrypt_stream_async(&[pair.public_key().clone()], &mut empty_reader, &mut sink)
+            .await
+            .unwrap(),
+        0
+    );
+    let mut source = &ciphertext[..];
+    assert_eq!(
+        cipher
+            .decrypt_stream_async(pair.private_key(), &mut source, &mut sink)
+            .await
+            .unwrap(),
+        plaintext.len() as u64
+    );
+}
+
+#[tokio::test]
 async fn short_transport_reads_enqueue_sized_chunks() {
     let input = vec![0xa5; 21];
     let count = run_stream_with_slots(

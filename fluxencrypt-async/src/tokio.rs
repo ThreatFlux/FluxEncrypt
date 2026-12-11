@@ -149,12 +149,10 @@ impl AsyncHybridCipher {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut stream_state = StreamState::new(self.cipher.config().stream_chunk_size);
-        let max_chunk_size = self
-            .cipher
-            .config()
-            .memory_limit_mb
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| FluxError::config("Memory limit is too large"))?;
+        let max_chunk_size = legacy_framed_limit(
+            self.cipher.config().memory_limit_mb,
+            private_key.key_size_bits(),
+        )?;
 
         loop {
             let mut length_bytes = [0u8; 4];
@@ -171,7 +169,7 @@ impl AsyncHybridCipher {
             let mut encrypted_chunk = vec![0u8; encrypted_length];
             reader.read_exact(&mut encrypted_chunk).await?;
             let decrypted_chunk =
-                decrypt_chunk_blocking(private_key, &encrypted_chunk, self).await?;
+                decrypt_chunk_blocking(private_key, encrypted_chunk, self).await?;
 
             writer.write_all(&decrypted_chunk).await?;
             stream_state.add_processed(encrypted_length as u64);
@@ -386,7 +384,10 @@ impl AsyncFileStreamCipher {
     /// Migrate a one-chunk unframed async RSA file from the previous writer.
     ///
     /// The complete bounded ciphertext is authenticated before this method
-    /// creates or replaces the destination. Restore the original writer's
+    /// stages plaintext in a private sibling file. A successful write and sync
+    /// replaces an existing destination or creates a new one with private
+    /// permissions. Authentication and staging errors leave an existing
+    /// destination unchanged. Restore the original writer's
     /// `stream_chunk_size` in `Config` for a chunk larger than the 64 KiB default;
     /// the one-chunk read remains bounded at 512 KiB plus RSA/GCM overhead.
     /// Current framed files use decrypt_file_async instead.
@@ -403,12 +404,26 @@ impl AsyncFileStreamCipher {
             .cipher
             .decrypt_legacy_unframed_chunk(private_key, source)
             .await?;
-        if let Some(parent) = output_path.as_ref().parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut destination = tokio::fs::File::create(output_path.as_ref()).await?;
-        destination.write_all(&plaintext).await?;
-        destination.flush().await?;
+        let parent = output_path
+            .as_ref()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await?;
+        let destination_path = fluxencrypt::publication_path(output_path.as_ref())?;
+        let staging_parent = destination_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temporary = fluxencrypt::secure_tempfile_in(staging_parent)?;
+        let mut staged_file = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
+        staged_file.write_all(&plaintext).await?;
+        staged_file.flush().await?;
+        staged_file.sync_all().await?;
+        drop(staged_file);
+        temporary
+            .persist(destination_path)
+            .map_err(|error| FluxError::from(error.error))?;
         Ok(encrypted_len)
     }
 
@@ -492,6 +507,19 @@ pub async fn decrypt_multiple_async(
     Ok(results)
 }
 
+fn legacy_framed_limit(memory_limit_mb: usize, key_size_bits: usize) -> Result<usize> {
+    const MAX_RSA_BLOB_PLAINTEXT: usize = 512 * 1024;
+    const NONCE_AND_TAG_BYTES: usize = 12 + 16;
+    let configured_limit = memory_limit_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| FluxError::config("Memory limit is too large"))?;
+    let format_limit = MAX_RSA_BLOB_PLAINTEXT
+        .checked_add(key_size_bits / 8)
+        .and_then(|size| size.checked_add(NONCE_AND_TAG_BYTES))
+        .ok_or_else(|| FluxError::config("Legacy RSA frame limit is too large"))?;
+    Ok(configured_limit.min(format_limit))
+}
+
 /// State tracking for streaming operations
 #[derive(Debug)]
 struct StreamState {
@@ -546,14 +574,13 @@ async fn encrypt_chunk_blocking(
 /// Decrypt a chunk using blocking task
 async fn decrypt_chunk_blocking(
     private_key: &PrivateKey,
-    chunk: &[u8],
+    chunk: Vec<u8>,
     cipher: &AsyncHybridCipher,
 ) -> Result<Vec<u8>> {
     let private_key_clone = private_key.clone();
-    let chunk_clone = chunk.to_vec();
     let cipher_clone = cipher.cipher.clone();
 
-    tokio::task::spawn_blocking(move || cipher_clone.decrypt(&private_key_clone, &chunk_clone))
+    tokio::task::spawn_blocking(move || cipher_clone.decrypt(&private_key_clone, &chunk))
         .await
         .map_err(|e| FluxError::other(e.into()))?
 }
@@ -574,6 +601,19 @@ mod tests {
     async fn test_async_file_cipher_creation() {
         let cipher = AsyncFileStreamCipher::default();
         assert!(cipher.cipher().inner().config().validate().is_ok());
+    }
+
+    #[test]
+    fn framed_rsa_limit_uses_actual_modulus_size() {
+        const MAX_PLAINTEXT: usize = 512 * 1024;
+        assert_eq!(
+            legacy_framed_limit(256, 2048).unwrap(),
+            MAX_PLAINTEXT + 256 + 28
+        );
+        assert_eq!(
+            legacy_framed_limit(256, 8192).unwrap(),
+            MAX_PLAINTEXT + 1024 + 28
+        );
     }
 
     #[tokio::test]
@@ -697,6 +737,39 @@ mod tests {
         assert_eq!(file_count, ciphertext.len() as u64);
         assert_eq!(tokio::fs::read(&output_path).await.unwrap(), expected);
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = tokio::fs::metadata(&output_path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+
+            // Replacing a formerly readable destination must not retain its
+            // permissions after the authenticated plaintext is published.
+            tokio::fs::set_permissions(&output_path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+            AsyncFileStreamCipher::default()
+                .decrypt_legacy_unframed_file_async(
+                    &fixture.join("ciphertext.bin"),
+                    &output_path,
+                    &private,
+                )
+                .await
+                .unwrap();
+            let mode = tokio::fs::metadata(&output_path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(tokio::fs::read(&output_path).await.unwrap(), expected);
+        }
+
         let mut tampered = ciphertext.clone();
         *tampered.last_mut().unwrap() ^= 1;
         let tampered_path = directory.path().join("tampered.bin");
@@ -730,6 +803,18 @@ mod tests {
                 .to_string()
                 .contains("exceeds one chunk")
         );
+    }
+
+    #[tokio::test]
+    async fn framed_rsa_rejects_oversized_length_before_reading_body() {
+        let pair = KeyPair::generate(2048).unwrap();
+        let maximum = legacy_framed_limit(256, pair.private_key().key_size_bits()).unwrap();
+        let length = u32::try_from(maximum + 1).unwrap().to_be_bytes();
+        let error = AsyncHybridCipher::default()
+            .decrypt_stream_async(pair.private_key(), &length[..], tokio::io::sink(), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid encrypted chunk size"));
     }
 
     #[tokio::test]

@@ -301,9 +301,9 @@ impl AsyncV2Cipher {
 
     /// Encrypt an async stream with one v2 envelope and authenticated records.
     ///
-    /// The reader and writer are owned by the operation. They must be `Send`
-    /// for compatibility with the stream API. If all stream workers are busy,
-    /// admission returns an I/O `WouldBlock` error so callers can retry.
+    /// Pass borrowed reader and writer handles to retain a live transport when
+    /// worker capacity is exhausted. Admission returns an I/O `WouldBlock`
+    /// error before either handle is polled, so the same handles can be retried.
     pub async fn encrypt_stream_async<R, W>(
         &self,
         recipients: &[RecipientPublicKey],
@@ -311,8 +311,8 @@ impl AsyncV2Cipher {
         writer: W,
     ) -> Result<u64>
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
     {
         let recipients = recipients.to_vec();
         let config = self.config.clone();
@@ -327,8 +327,9 @@ impl AsyncV2Cipher {
     /// Authenticated records may be delivered before the terminal record is
     /// reached. A successful return proves that the complete stream was
     /// authenticated; an error means consumers must discard provisional output.
-    /// If all stream workers are busy, admission returns an I/O `WouldBlock`
-    /// error so callers can retry.
+    /// Pass borrowed reader and writer handles to retain a live transport when
+    /// worker capacity is exhausted. Admission returns an I/O `WouldBlock`
+    /// before either handle is polled, so the same handles can be retried.
     pub async fn decrypt_stream_async<R, W>(
         &self,
         recipient: &RecipientPrivateKey,
@@ -336,8 +337,8 @@ impl AsyncV2Cipher {
         writer: W,
     ) -> Result<u64>
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
     {
         let recipient = recipient.clone();
         let config = self.config.clone();
