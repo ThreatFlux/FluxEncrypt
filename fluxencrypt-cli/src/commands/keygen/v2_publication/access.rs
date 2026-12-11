@@ -109,13 +109,34 @@ fn copy_linux_access_with_policy(
     let original = source.metadata()?;
     let original_acl = acl_policy(source)?;
     let destination_acl = acl_policy(destination)?;
-    match (&original_acl, &destination_acl) {
+    apply_linux_access_policy(&original, &original_acl, &destination_acl, destination)?;
+    destination.set_permissions(original.permissions())?;
+
+    if !linux_access_matches(destination, &original, &original_acl, &acl_policy)?
+        || !linux_access_matches(source, &original, &original_acl, &acl_policy)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "public key access policy changed during staging",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_access_policy(
+    original: &std::fs::Metadata,
+    original_acl: &LinuxAclPolicy,
+    destination_acl: &LinuxAclPolicy,
+    destination: &File,
+) -> io::Result<()> {
+    match (original_acl, destination_acl) {
         (LinuxAclPolicy::Enabled(acl), LinuxAclPolicy::Enabled(_)) => {
-            copy_linux_owner_group(&original, destination)?;
+            copy_linux_owner_group(original, destination)?;
             copy_linux_acl(destination, acl.as_deref())?;
         }
         (LinuxAclPolicy::Disabled, LinuxAclPolicy::Disabled) => {
-            copy_linux_owner_group(&original, destination)?;
+            copy_linux_owner_group(original, destination)?;
         }
         _ => {
             return Err(io::Error::new(
@@ -124,19 +145,20 @@ fn copy_linux_access_with_policy(
             ));
         }
     }
-    destination.set_permissions(original.permissions())?;
-
-    if !same_unix_access_metadata(&destination.metadata()?, &original)
-        || acl_policy(destination)? != original_acl
-        || !same_unix_access_metadata(&source.metadata()?, &original)
-        || acl_policy(source)? != original_acl
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "public key access policy changed during staging",
-        ));
-    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_access_matches(
+    file: &File,
+    original: &std::fs::Metadata,
+    expected_acl: &LinuxAclPolicy,
+    acl_policy: &impl Fn(&File) -> io::Result<LinuxAclPolicy>,
+) -> io::Result<bool> {
+    Ok(
+        same_unix_access_metadata(&file.metadata()?, original)
+            && &acl_policy(file)? == expected_acl,
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
