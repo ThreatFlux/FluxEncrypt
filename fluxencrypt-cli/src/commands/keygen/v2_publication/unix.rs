@@ -32,18 +32,12 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
         Mode::empty(),
     )?;
     let parent_stat = fs::fstat(&parent_fd)?;
-    let (directory_mode, file_mode, group_access) = desired_modes(parent_stat.st_mode as u32);
+    let parent_mode = parent_stat.st_mode as u32;
+    let (directory_mode, file_mode, _) = desired_modes(parent_mode);
     let parent_group = Gid::from_raw(parent_stat.st_gid as _);
     let can_assign_group =
         geteuid().is_root() || parent_group == getegid() || getgroups()?.contains(&parent_group);
-    let other_access = parent_stat.st_mode as u32 & 0o003 == 0o003;
-    if group_access && !can_assign_group && !other_access {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot preserve the output directory group for keygen locks",
-        ));
-    }
-    let group = (group_access && can_assign_group).then_some(parent_group);
+    let group = required_lock_group(parent_mode, can_assign_group, parent_group)?;
     let directory = open_lock_directory(&parent_fd, directory_mode, group)?;
     let lock = open_lock_file(&directory, name, file_mode, group)?;
     lock.lock()?;
@@ -89,7 +83,13 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
         } else {
             0
         }
-        | if group_access { 0o2000 } else { 0 }
+        // Files created inside the lock directory must inherit the same GID
+        // even when only the parent's "other" class permits publication.
+        | if group_access || other_access {
+            0o2000
+        } else {
+            0
+        }
         | if other_access {
             0o003 | (parent_mode & 0o004)
         } else {
@@ -106,6 +106,27 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
         Mode::from_raw_mode(file as RawMode),
         group_access,
     )
+}
+
+fn required_lock_group(
+    parent_mode: u32,
+    can_assign_group: bool,
+    parent_group: Gid,
+) -> io::Result<Option<Gid>> {
+    let group_access = parent_mode & 0o030 == 0o030;
+    let other_access = parent_mode & 0o003 == 0o003;
+    let asymmetric_access = group_access != other_access;
+    let needs_parent_group = asymmetric_access || (group_access && can_assign_group);
+    // A setgid parent supplies the right GID even to a named-ACL writer who
+    // cannot chgrp. Otherwise an outside creator's primary GID can make a
+    // parent-authorized peer match the lock directory's denied group class.
+    if asymmetric_access && !can_assign_group && parent_mode & 0o2000 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shared output directory needs setgid or membership in its group for keygen locks",
+        ));
+    }
+    Ok(needs_parent_group.then_some(parent_group))
 }
 
 fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> io::Result<OwnedFd> {
@@ -277,10 +298,26 @@ fn repair_or_wait<Fd: AsFd>(
         }
         if stat.st_uid == geteuid().as_raw() {
             if needs_group {
-                fs::fchown(fd, None, group)?;
+                fs::fchown(fd, None, group).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "cannot set keygen lock {kind} to the output directory group: {error}"
+                        ),
+                    )
+                })?;
             }
             fs::fchmod(fd, desired)?;
-            return Ok(());
+            let repaired = fs::fstat(fd)?;
+            if repaired.st_mode as u64 & 0o7777 == required
+                && group.is_none_or(|gid| repaired.st_gid == gid.as_raw())
+            {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("keygen lock {kind} could not preserve its required group and mode"),
+            ));
         }
         if attempt < 99 {
             std::thread::sleep(Duration::from_millis(1));
@@ -302,8 +339,27 @@ mod tests {
     fn asymmetric_parent_does_not_grant_its_group_write_access() {
         let (directory, file, group_access) = desired_modes(0o713);
         assert!(!group_access);
+        assert_eq!(directory.as_raw_mode() as u64, 0o3703);
         assert_eq!(directory.as_raw_mode() as u64 & 0o070, 0);
         assert_eq!(file.as_raw_mode() as u64 & 0o060, 0);
+    }
+
+    #[test]
+    fn inherited_parent_gid_allows_named_acl_writer_but_asymmetry_requires_setgid() {
+        let parent_group = getegid();
+        assert!(required_lock_group(0o2770, false, parent_group).is_ok());
+        assert!(required_lock_group(0o2713, false, parent_group).is_ok());
+        assert!(
+            required_lock_group(0o1777, false, parent_group)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            required_lock_group(0o713, false, parent_group)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
