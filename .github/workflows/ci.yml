@@ -219,7 +219,7 @@ jobs:
     - name: Verify CLI plaintext output ACL on Windows
       run: |
         set -euo pipefail
-        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_feedback_regressions plaintext_output_has_private_acl -- --nocapture 2>&1 | tee cli-plaintext-acl-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_windows_acl_regressions plaintext_output_has_private_acl -- --nocapture 2>&1 | tee cli-plaintext-acl-test.log
         grep -Eq 'test result: ok[.] 2 passed; 0 failed' cli-plaintext-acl-test.log
     - name: Verify secure temp ACL decisions and staging on Windows
       run: |
