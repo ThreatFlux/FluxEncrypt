@@ -71,6 +71,11 @@ hidden `.fluxencrypt-keygen-locks-v2` directory on Unix (or
 basename so later CLI processes lock the same file, including filesystem name
 aliases. Use a trusted output directory: publishers with directory write access
 can affect its lock namespace as well as the key files.
+On Linux, keygen rejects an output directory with a POSIX access or default
+ACL before creating lock artifacts. ACL inheritance can grant named users or
+groups more access to a lock than to the output directory. Existing lock
+directories and files with POSIX ACLs are also rejected. Use a setgid output
+directory with ordinary group permissions for shared publishing.
 
 If an output directory changes from private to shared, its existing Unix lock
 directory and lock files can still have private permissions. Before allowing

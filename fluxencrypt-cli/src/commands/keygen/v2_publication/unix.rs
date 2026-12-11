@@ -14,6 +14,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::Duration;
 
+mod acl_policy;
+
 // The earlier unpublished head used a non-shareable directory under umask 022.
 const LOCK_DIRECTORY: &str = ".fluxencrypt-keygen-locks-v2";
 
@@ -33,6 +35,7 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     )?;
     let parent_stat = fs::fstat(&parent_fd)?;
     let parent_mode = parent_stat.st_mode as u32;
+    acl_policy::reject_extended_acl(&parent_fd, "output directory")?;
     let (directory_mode, file_mode, _) = desired_modes(parent_mode);
     let parent_group = Gid::from_raw(parent_stat.st_gid as _);
     let can_assign_group =
@@ -83,9 +86,9 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
         } else {
             0
         }
-        // Files created inside the lock directory must inherit the same GID
-        // even when only the parent's "other" class permits publication.
-        | if group_access || other_access {
+        // Asymmetric group/other access needs a stable inherited group. When
+        // both classes may publish, the lock namespace is independent of GID.
+        | if group_access != other_access {
             0o2000
         } else {
             0
@@ -116,20 +119,13 @@ fn required_lock_group(
     let group_access = parent_mode & 0o030 == 0o030;
     let other_access = parent_mode & 0o003 == 0o003;
     let asymmetric_access = group_access != other_access;
-    let needs_parent_group = asymmetric_access || (group_access && can_assign_group);
-    // A setgid parent supplies the right GID to a named-ACL writer in the
-    // group-only case. For other-only access, an outside creator's chmod can
-    // silently clear inherited setgid after umask masks the initial mode.
-    if other_access && !group_access && !can_assign_group {
+    let needs_parent_group = asymmetric_access;
+    // Asymmetric access needs the parent GID for consistent group-vs-other
+    // precedence. ACL-only outside-group publishers are rejected above.
+    if asymmetric_access && !can_assign_group {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "other-writable output directory needs membership in its group for keygen locks",
-        ));
-    }
-    if group_access && !other_access && !can_assign_group && parent_mode & 0o2000 == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "shared output directory needs setgid or membership in its group for keygen locks",
+            "shared output directory needs membership in its group for keygen locks",
         ));
     }
     Ok(needs_parent_group.then_some(parent_group))
@@ -138,6 +134,7 @@ fn required_lock_group(
 fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> io::Result<OwnedFd> {
     create_lock_directory(parent, desired)?;
     let directory = open_lock_directory_handle(parent)?;
+    acl_policy::reject_extended_acl(&directory, "directory")?;
     repair_lock_directory(parent, &directory, desired, group)?;
     Ok(directory)
 }
@@ -300,6 +297,7 @@ fn open_lock_file(
             "keygen lock must be a regular file with one link",
         ));
     }
+    acl_policy::reject_extended_acl(&file, "file")?;
     repair_or_wait(&file, desired, group, "file")?;
     Ok(file)
 }
@@ -380,9 +378,18 @@ mod tests {
     }
 
     #[test]
-    fn inherited_parent_gid_allows_named_acl_writer_but_other_only_access_needs_membership() {
+    fn asymmetric_access_needs_parent_group_membership() {
         let parent_group = getegid();
-        assert!(required_lock_group(0o2770, false, parent_group).is_ok());
+        assert_eq!(
+            required_lock_group(0o2770, false, parent_group)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            required_lock_group(0o2770, true, parent_group).unwrap(),
+            Some(parent_group)
+        );
         assert_eq!(
             required_lock_group(0o2713, false, parent_group)
                 .unwrap_err()
@@ -394,6 +401,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            required_lock_group(0o1777, true, parent_group)
+                .unwrap()
+                .is_none()
+        );
+        let (directory, file, _) = desired_modes(0o1777);
+        assert_eq!(directory.as_raw_mode() as u64, 0o1777);
+        assert_eq!(file.as_raw_mode() as u64, 0o666);
         assert_eq!(
             required_lock_group(0o713, false, parent_group)
                 .unwrap_err()
@@ -406,7 +421,7 @@ mod tests {
     fn readless_shared_parent_does_not_expose_lock_basenames() {
         let (directory, file, group_access) = desired_modes(0o733);
         assert!(group_access);
-        assert_eq!(directory.as_raw_mode() as u64, 0o3733);
+        assert_eq!(directory.as_raw_mode() as u64, 0o1733);
         assert_eq!(file.as_raw_mode() as u64, 0o666);
 
         let output = tempfile::tempdir().unwrap();
@@ -416,7 +431,7 @@ mod tests {
         let lock_dir = output.path().join(LOCK_DIRECTORY);
         assert_eq!(
             std::fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o7777,
-            0o3733
+            0o1733
         );
         assert_eq!(
             std::fs::metadata(lock_dir.join("recipient.pub"))
