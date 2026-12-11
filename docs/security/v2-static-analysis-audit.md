@@ -17,8 +17,12 @@ each alert needs its own audited disposition in Codacy.
 | `fluxencrypt-cli/src/commands/keygen/v2_publication/unix_tests.rs:8` | `args_os` | This is a `#[cfg(test)]` child test. It canonicalizes its own executable path and uses a fixed test name and marker, not untrusted command input. |
 
 The [macOS CI job](../../.github/workflows/ci.yml) exercises public-key ACL
-preservation, inherited-ACE rejection, and private-file ACL rejection before
-secret writes. The Unix test suite exercises both child-process fixtures.
+preservation and inherited-ACE rejection during rotation. Its private-staging
+tests reject an ACL-bearing parent before creating a secret file and check
+that a new tempfile remains ACL-free through persistence. The implementation
+also checks the opened staging inode before returning it; these tests do not
+inject an ACL between tempfile creation and that check. The Unix test suite
+exercises both child-process fixtures.
 These tests complement the pointer and ownership review; they do not prove the
 absence of all platform or protocol defects.
 
