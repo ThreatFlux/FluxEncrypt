@@ -76,6 +76,12 @@ ACL before creating lock artifacts. ACL inheritance can grant named users or
 groups more access to a lock than to the output directory. Existing lock
 directories and files with POSIX ACLs are also rejected. Use a setgid output
 directory with ordinary group permissions for shared publishing.
+On macOS, private key and plaintext staging rejects output directories with
+extended ACLs before creating a named staging inode. The new inode's ACL is
+checked before writing secrets. Staging fails if the access policy cannot be
+verified. This covers private key export and decrypted plaintext output. Use
+an output directory whose owner and path components are trusted: they must not
+change its ACL or swap the checked path during staging.
 
 If an output directory changes from private to shared, its existing Unix lock
 directory and lock files can still have private permissions. Before allowing

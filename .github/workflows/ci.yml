@@ -306,6 +306,14 @@ jobs:
         cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli access_tests::macos_ -- --nocapture 2>&1 | tee macos-acl-test.log
         grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_acl_survives_public_rotation_and_rollback ... ok' macos-acl-test.log
         grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_rotation_rejects_newly_inherited_write_ace_before_publication ... ok' macos-acl-test.log
+    - name: Reject inherited ACLs before macOS secret staging
+      if: matrix.target == 'aarch64-apple-darwin'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt --lib secure_temp::macos::tests:: -- --nocapture 2>&1 | tee macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::private_temp_remains_acl_free_after_persistence ... ok' macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::rejects_inherited_read_acl_before_creating_private_temp ... ok' macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::readless_parent_without_acl_supports_private_temp ... ok' macos-secret-acl-test.log
 
   benchmark:
     permissions:

@@ -75,11 +75,21 @@ fn checked_access_allowed_ace_sid(
 
 /// Create a private temporary file in `parent`, removed on drop unless persisted.
 ///
-/// Uses tempfile's private default permissions on non-Windows platforms.
+/// Uses tempfile's private default permissions on non-Windows platforms and
+/// rejects macOS parents with extended ACLs before a staging inode exists and
+/// verifies the new inode's ACL before callers can write secret data.
 #[cfg(not(windows))]
 pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::NamedTempFile::new_in(parent)
+    #[cfg(target_os = "macos")]
+    macos::reject_parent_acl(parent)?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(target_os = "macos")]
+    macos::reject_extended_acl(temporary.as_file(), "staging file")?;
+    Ok(temporary)
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 /// Number of distinct principals to grant access to a private temporary file.
 ///
