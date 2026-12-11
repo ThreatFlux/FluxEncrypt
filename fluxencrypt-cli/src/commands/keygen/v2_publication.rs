@@ -2,7 +2,9 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxencrypt::RecipientKeyPair;
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(windows, test))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
@@ -12,6 +14,10 @@ use zeroize::Zeroizing;
 mod windows;
 #[cfg(windows)]
 use windows::copy_windows_dacl;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::lock_keygen_basename;
 
 // Existing public bundles are only a few KiB. Reject ordinary special-file
 // paths and bound copies of preexisting files to avoid unbounded disk use.
@@ -64,6 +70,7 @@ fn validate_public_source(source: &File) -> io::Result<u64> {
 
 /// The persistent lock file keeps the inode stable for other CLI processes.
 /// Closing the returned handle releases the OS lock, including on early error.
+#[cfg(windows)]
 pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     let lock_path = keygen_lock_path(public_path)?;
     let lock = OpenOptions::new()
@@ -76,6 +83,7 @@ pub(super) fn lock_keygen_basename(public_path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+#[cfg(windows)]
 fn keygen_lock_path(public_path: &Path) -> io::Result<std::path::PathBuf> {
     let name = public_path
         .file_name()
@@ -100,6 +108,18 @@ fn keygen_lock_path(public_path: &Path) -> io::Result<std::path::PathBuf> {
         Err(error) => return Err(error),
     }
     fluxencrypt::publication_path(&directory.join(name))
+}
+
+#[cfg(all(unix, test))]
+fn keygen_lock_path(public_path: &Path) -> io::Result<std::path::PathBuf> {
+    let name = public_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing key basename"))?;
+    Ok(public_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".fluxencrypt-keygen-locks")
+        .join(name))
 }
 
 pub(super) fn write_v2_keypair(
