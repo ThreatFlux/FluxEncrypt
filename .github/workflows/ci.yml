@@ -117,7 +117,9 @@ jobs:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
       with:
-        toolchain: 1.100.1
+        # LLVM 23's llvm-profdata SIGILLs when merging this suite's profiles.
+        # The MSRV toolchain runs the same full instrumented workspace suite.
+        toolchain: 1.97.1
         components: llvm-tools-preview
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6  # v2.90.16
@@ -127,7 +129,6 @@ jobs:
       env:
         PROPTEST_CASES: 8
         PROPTEST_MAX_SHRINK_ITERS: 10
-        LLVM_PROFDATA_FLAGS: --num-threads=1
       run: cargo llvm-cov --locked --release --all-features --workspace --lcov --output-path lcov.info
     - name: Retain coverage report
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
