@@ -128,7 +128,7 @@ fn retry_access<T>(mut action: impl FnMut() -> rustix::io::Result<T>) -> io::Res
     for attempt in 0..100 {
         match action() {
             Ok(value) => return Ok(value),
-            Err(Errno::ACCES | Errno::PERM) if attempt < 99 => {
+            Err(Errno::ACCESS | Errno::PERM) if attempt < 99 => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => return Err(error.into()),

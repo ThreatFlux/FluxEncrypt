@@ -17,7 +17,7 @@ use windows::copy_windows_dacl;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-use unix::lock_keygen_basename;
+pub(super) use unix::lock_keygen_basename;
 
 // Existing public bundles are only a few KiB. Reject ordinary special-file
 // paths and bound copies of preexisting files to avoid unbounded disk use.
