@@ -128,11 +128,50 @@ jobs:
       with:
         tool: cargo-llvm-cov@0.9.4
     - name: Generate code coverage
+      id: coverage
       env:
         PROPTEST_CASES: 8
         PROPTEST_MAX_SHRINK_ITERS: 10
         LLVM_PROFDATA_FLAGS: --num-threads=1
       run: cargo llvm-cov --locked --release --all-features --workspace --lcov --output-path lcov.info
+    - name: Diagnose profile merge failure
+      if: ${{ failure() && steps.coverage.outcome == 'failure' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        profiles=(target/llvm-cov-target/*.profraw)
+        host="$(rustc -vV | sed -n 's/^host: //p')"
+        profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
+        report=target/llvm-cov-target/profile-merge-diagnostics.tsv
+        printf 'profile\tbytes\tmerge_exit\n' > "$report"
+        echo "Probing ${#profiles[@]} profiles with $profdata"
+        ulimit -c 0
+        for profile in "${profiles[@]}"; do
+          bytes="$(stat -c %s "$profile")"
+          if "$profdata" merge -sparse --num-threads=1 "$profile" \
+            -o "$RUNNER_TEMP/fluxencrypt-profile-probe.profdata" \
+            > "$RUNNER_TEMP/fluxencrypt-profile-probe.log" 2>&1; then
+            exit_code=0
+          else
+            exit_code=$?
+            echo "::warning::Profile merge failed for $profile ($bytes bytes, exit $exit_code)"
+            tail -n 4 "$RUNNER_TEMP/fluxencrypt-profile-probe.log"
+          fi
+          printf '%s\t%s\t%s\n' "$profile" "$bytes" "$exit_code" >> "$report"
+        done
+        echo "Profile probe results: $report"
+    - name: Retain coverage merge inputs on failure
+      if: ${{ failure() && steps.coverage.outcome == 'failure' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: coverage-profraw-failure
+        path: |
+          target/llvm-cov-target/*.profraw
+          target/llvm-cov-target/FluxEncrypt-profraw-list
+          target/llvm-cov-target/profile-merge-diagnostics.tsv
+        if-no-files-found: warn
+        compression-level: 1
     - name: Retain coverage report
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
