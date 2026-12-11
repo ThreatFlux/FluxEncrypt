@@ -41,7 +41,7 @@ fn bare_relative_public_basename_uses_current_directory() {
     run_lock_test_in_child(
         &format!(
             "{}::bare_relative_public_basename_uses_current_directory",
-            module_path!()
+            module_path!().split_once("::").unwrap().1
         ),
         MARKER,
         directory.path(),
@@ -118,7 +118,7 @@ fn fifo_lock_path_is_rejected_without_blocking() {
     run_lock_test_in_child(
         &format!(
             "{}::fifo_lock_path_is_rejected_without_blocking",
-            module_path!()
+            module_path!().split_once("::").unwrap().1
         ),
         MARKER,
         directory.path(),
