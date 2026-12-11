@@ -34,7 +34,7 @@ fn bare_relative_public_basename_uses_current_directory() {
     const MARKER: &str = "FLUXENCRYPT_TEST_BARE_RELATIVE_LOCK";
     if std::env::var_os(MARKER).is_some() {
         let _lock = lock_keygen_basename(Path::new("bare-relative.pub")).unwrap();
-        assert!(Path::new(".fluxencrypt-keygen-locks/bare-relative.pub").is_file());
+        assert!(Path::new(".fluxencrypt-keygen-locks-v2/bare-relative.pub").is_file());
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -49,7 +49,7 @@ fn bare_relative_public_basename_uses_current_directory() {
     assert!(
         directory
             .path()
-            .join(".fluxencrypt-keygen-locks/bare-relative.pub")
+            .join(".fluxencrypt-keygen-locks-v2/bare-relative.pub")
             .is_file()
     );
 }
@@ -64,7 +64,8 @@ fn group_writable_parent_keeps_shared_lock_access() {
     let public = directory.path().join("recipient.pub");
     let _lock = lock_keygen_basename(&public).unwrap();
     let parent = fs::metadata(directory.path()).unwrap();
-    let lock_directory = fs::metadata(directory.path().join(".fluxencrypt-keygen-locks")).unwrap();
+    let lock_directory =
+        fs::metadata(directory.path().join(".fluxencrypt-keygen-locks-v2")).unwrap();
     let lock_file = fs::metadata(keygen_lock_path(&public).unwrap()).unwrap();
     assert_eq!(lock_directory.gid(), parent.gid());
     assert_eq!(lock_directory.mode() & 0o3770, 0o3770);
@@ -89,7 +90,7 @@ fn near_path_limit_public_name_can_be_locked() {
     assert!(public.as_os_str().as_bytes().len() < libc::PATH_MAX as usize);
     assert!(
         parent
-            .join(".fluxencrypt-keygen-locks/recipient.pub")
+            .join(".fluxencrypt-keygen-locks-v2/recipient.pub")
             .as_os_str()
             .as_bytes()
             .len()
@@ -106,7 +107,7 @@ fn fifo_lock_path_is_rejected_without_blocking() {
         let _lock = lock_keygen_basename(Path::new("ordinary.pub")).unwrap();
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
-            Path::new(".fluxencrypt-keygen-locks/fifo.pub"),
+            Path::new(".fluxencrypt-keygen-locks-v2/fifo.pub"),
             rustix::fs::Mode::from_raw_mode(0o600),
         )
         .unwrap();

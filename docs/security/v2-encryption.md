@@ -66,9 +66,11 @@ two separate filenames:
 a reader during publication, or a crash between the two renames, can observe a
 mismatched pair. Stop readers during rotation, back up the old pair, and verify
 that the new public bundle matches the private bundle before distribution. The
-hidden `.fluxencrypt-keygen-locks` directory retains one lock file per public
+hidden `.fluxencrypt-keygen-locks-v2` directory on Unix (or
+`.fluxencrypt-keygen-locks` on Windows) retains one lock file per public
 basename so later CLI processes lock the same file, including filesystem name
-aliases.
+aliases. Use a trusted output directory: publishers with directory write access
+can affect its lock namespace as well as the key files.
 
 ## Envelope header
 
