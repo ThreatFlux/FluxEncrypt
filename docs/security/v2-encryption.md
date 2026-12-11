@@ -81,10 +81,11 @@ under the intended output directory, then move that entire directory into a
 private backup outside the output directory. Keep all publishers stopped during
 the move: a process using the old lock files and one using newly created files
 would otherwise have different locks for the same basename. Run one keygen
-operation as an authorized publisher to create the new lock directory with the
-current parent permissions, and verify that each intended publisher can access
-it before resuming concurrent key generation. Retain the backup until the new
-lock namespace and key pair have been checked. Do not change a live lock file's
+operation under a fresh basename as an authorized publisher to create the new
+lock directory without rotating an existing key pair. Verify that each intended
+publisher can access it before resuming concurrent key generation. Retain the
+backup until the new lock namespace and key pair have been checked. Do not
+change a live lock file's
 permissions or remove an active lock directory.
 
 ## Envelope header

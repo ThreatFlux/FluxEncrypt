@@ -108,6 +108,8 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.97.1
     permissions:
       contents: read
       id-token: write  # Codecov OIDC upload; no CODECOV_TOKEN secret is read.
