@@ -279,9 +279,14 @@ fn generate<K: Kem>(suite: RecipientSuite) -> Result<RecipientKeyPair> {
         key_id: key_id(suite, &material),
         material,
     };
+    // Serialize directly into the allocation that will be wiped on drop.
+    // `to_bytes().to_vec()` leaves the provider's temporary byte array
+    // containing the private scalar/seed on the stack.
+    let mut secret = Zeroizing::new(vec![0u8; K::PrivateKey::size()]);
+    private.write_exact(&mut secret);
     let private = RecipientPrivateKey {
         public: public.clone(),
-        secret: Zeroizing::new(private.to_bytes().to_vec()),
+        secret,
     };
     Ok(RecipientKeyPair { public, private })
 }

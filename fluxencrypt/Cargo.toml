@@ -24,6 +24,7 @@ hpke = { workspace = true }
 ml-kem = { workspace = true }
 hybrid-array = { workspace = true }
 rand_core = { workspace = true }
+rand_chacha = { workspace = true }
 shake = { workspace = true }
 subtle = { workspace = true }
 tempfile = { workspace = true }

@@ -304,6 +304,131 @@ fn forced_rotation_failure_keeps_previous_pair() {
     assert_eq!(std::fs::read(&private).unwrap(), prior_private);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_posix_acl_survives_public_rotation_and_rollback() {
+    use rustix::fs::{self as rustix_fs, XattrFlags};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const ACL: &str = "system.posix_acl_access";
+    let directory = tempfile::tempdir().unwrap();
+    let public = directory.path().join("recipient.pub");
+    let private = directory.path().join("recipient.fek");
+    let previous = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    fs::write(&public, previous.public_key().to_bytes()).unwrap();
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // ACL_MASK is rw while ACL_GROUP_OBJ is read-only. The visible group
+    // mode is therefore rw even though the owning group cannot write.
+    let mut entries = 2u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (1u16, 6u16, u32::MAX),
+        (2, 6, 65_534),
+        (4, 4, u32::MAX),
+        (16, 6, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        entries.extend_from_slice(&tag.to_le_bytes());
+        entries.extend_from_slice(&permissions.to_le_bytes());
+        entries.extend_from_slice(&id.to_le_bytes());
+    }
+    rustix_fs::setxattr(&public, ACL, &entries, XattrFlags::empty()).unwrap();
+    let original_acl = rustix_fs::getxattr(&public, ACL, vec![0u8; entries.len()]).unwrap();
+    let original = fs::metadata(&public).unwrap();
+    assert_eq!(original.mode() & 0o770, 0o660);
+
+    let next = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let source = File::open(&public).unwrap();
+    let staged = stage_public(&public, &next.public_key().to_bytes(), Some(&source)).unwrap();
+    let backup = backup_public(&public, &source).unwrap();
+    for file in [staged.as_file(), backup.as_file()] {
+        let metadata = file.metadata().unwrap();
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+            (original.uid(), original.gid(), original.mode() & 0o7777)
+        );
+        assert_eq!(
+            rustix_fs::fgetxattr(file, ACL, vec![0u8; entries.len()]).unwrap(),
+            original_acl
+        );
+    }
+
+    let staged_private = stage_private(&private, &next.private_key().to_bytes()).unwrap();
+    let result = publish_staged(
+        staged,
+        staged_private,
+        Some(backup),
+        PublicationTargets {
+            public: &public,
+            private: &private,
+            existing: ExistingTargets {
+                public: true,
+                private: false,
+            },
+        },
+        |_, _, _| Err(io::Error::other("injected private publication failure")),
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&public).unwrap(), previous.public_key().to_bytes());
+    assert_eq!(
+        rustix_fs::getxattr(&public, ACL, vec![0u8; entries.len()]).unwrap(),
+        original_acl
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_survives_public_rotation_and_rollback() {
+    use std::process::Command;
+
+    fn acl(path: &Path) -> String {
+        let output = Command::new("ls").arg("-le").arg(path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let public = directory.path().join("recipient.pub");
+    let private = directory.path().join("recipient.fek");
+    let previous = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    fs::write(&public, previous.public_key().to_bytes()).unwrap();
+    let changed = Command::new("chmod")
+        .arg("+a")
+        .arg("everyone deny write")
+        .arg(&public)
+        .status()
+        .unwrap();
+    assert!(changed.success());
+    assert!(acl(&public).contains("everyone deny write"));
+
+    let next = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let source = File::open(&public).unwrap();
+    let staged = stage_public(&public, &next.public_key().to_bytes(), Some(&source)).unwrap();
+    let backup = backup_public(&public, &source).unwrap();
+    for file in [&staged, &backup] {
+        assert!(acl(file.path()).contains("everyone deny write"));
+    }
+
+    let staged_private = stage_private(&private, &next.private_key().to_bytes()).unwrap();
+    let result = publish_staged(
+        staged,
+        staged_private,
+        Some(backup),
+        PublicationTargets {
+            public: &public,
+            private: &private,
+            existing: ExistingTargets {
+                public: true,
+                private: false,
+            },
+        },
+        |_, _, _| Err(io::Error::other("injected private publication failure")),
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&public).unwrap(), previous.public_key().to_bytes());
+    assert!(acl(&public).contains("everyone deny write"));
+}
+
 #[test]
 fn rollback_failure_retains_public_backup_for_recovery() {
     let directory = tempfile::tempdir().unwrap();

@@ -31,7 +31,7 @@ use hpke::{
     kem::{
         DhP256HkdfSha256, DhP384HkdfSha384, Kem, MlKem768, MlKem768P256, MlKem1024, MlKem1024P384,
     },
-    setup_receiver, setup_sender,
+    setup_receiver, setup_sender_with_rng,
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},

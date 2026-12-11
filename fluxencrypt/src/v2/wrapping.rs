@@ -1,4 +1,6 @@
 use super::*;
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
 
 fn info(preheader_hash: &[u8; 32], public: &RecipientPublicKey) -> Vec<u8> {
     let mut out = Vec::with_capacity(INFO_DOMAIN.len() + 32 + 32 + public.material.len());
@@ -18,6 +20,12 @@ fn wrap_aad(preheader_hash: &[u8; 32], public: &RecipientPublicKey, enc: &[u8]) 
     out.extend_from_slice(&public.material);
     out.extend_from_slice(enc);
     out
+}
+
+fn sender_rng_with(fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<ChaCha20Rng> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    fill(seed.as_mut())?;
+    Ok(ChaCha20Rng::from_seed(*seed))
 }
 
 pub(super) fn wrap_dek(
@@ -53,9 +61,19 @@ fn wrap_for<K: Kem, D: Kdf>(
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let pk = K::PublicKey::from_bytes(&public.material)
         .map_err(|_| FluxError::key("Invalid V2 public key"))?;
-    let (enc, mut sender) =
-        setup_sender::<AesGcm256, D, K>(&OpModeS::Base, &pk, &info(preheader_hash, public))
-            .map_err(|_| FluxError::crypto("V2 HPKE sender setup failed"))?;
+    // hpke::setup_sender uses an infallible RNG adapter and panics if OS
+    // entropy fails. Seed a CSPRNG through the fallible API instead.
+    let mut rng = sender_rng_with(|seed| {
+        getrandom::fill(seed)
+            .map_err(|_| FluxError::crypto("Secure random HPKE sender setup failed"))
+    })?;
+    let (enc, mut sender) = setup_sender_with_rng::<AesGcm256, D, K>(
+        &OpModeS::Base,
+        &pk,
+        &info(preheader_hash, public),
+        &mut rng,
+    )
+    .map_err(|_| FluxError::crypto("V2 HPKE sender setup failed"))?;
     let enc_bytes = enc.to_bytes().to_vec();
     let wrapped = sender
         .seal(dek, &wrap_aad(preheader_hash, public, &enc_bytes))
@@ -155,4 +173,16 @@ fn validate_enc_for<K: Kem>(enc: &[u8]) -> Result<()> {
 
 fn enc_size<K: Kem>() -> usize {
     <K::EncappedKey as Serializable>::size()
+}
+
+#[cfg(test)]
+mod sender_rng_tests {
+    use super::*;
+
+    #[test]
+    fn entropy_failure_returns_an_error_before_sender_setup() {
+        let error = sender_rng_with(|_| Err(FluxError::crypto("injected entropy failure")))
+            .expect_err("entropy failure must not panic");
+        assert!(error.to_string().contains("injected entropy failure"));
+    }
 }

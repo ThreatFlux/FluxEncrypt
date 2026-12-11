@@ -219,15 +219,14 @@ fn stage_public(path: &Path, bytes: &[u8], source: Option<&File>) -> io::Result<
         // A new public file retains the ordinary 0666-and-umask creation mode.
         // The empty probe applies the umask without making incomplete key data
         // readable. A rotation retains the previous public file's mode.
-        let permissions = if let Some(source) = source {
-            source.metadata()?.permissions()
+        if let Some(source) = source {
+            access::copy_unix_access(source, temporary.as_file())?;
         } else {
             let probe = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o666))
                 .tempfile_in(parent)?;
-            probe.as_file().metadata()?.permissions()
-        };
-        temporary.as_file().set_permissions(permissions)?;
+            access::copy_unix_access(probe.as_file(), temporary.as_file())?;
+        }
         temporary.as_file().sync_all()?;
     }
     Ok(temporary)
@@ -268,9 +267,7 @@ fn backup_public(path: &Path, source: &File) -> io::Result<NamedTempFile> {
     #[cfg(windows)]
     copy_windows_dacl(source, backup.as_file())?;
     #[cfg(unix)]
-    backup
-        .as_file()
-        .set_permissions(source.metadata()?.permissions())?;
+    access::copy_unix_access(source, backup.as_file())?;
     backup.as_file().sync_all()?;
     Ok(backup)
 }
@@ -306,6 +303,8 @@ fn rollback_public(path: &Path, backup: Option<NamedTempFile>) -> io::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
+mod access;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]
