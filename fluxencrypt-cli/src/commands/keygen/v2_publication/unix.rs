@@ -478,7 +478,13 @@ mod tests {
     #[test]
     fn lock_under_inherited_umask() {
         if let Some(public) = std::env::var_os("FLUXENCRYPT_KEYGEN_UMASK_PUBLIC") {
-            drop(lock_keygen_basename(Path::new(&public)).unwrap());
+            let lock = lock_keygen_basename(Path::new(&public));
+            // The parent launches this isolated test process with umask 0777.
+            // Restore a private but readable mask before the coverage runtime
+            // writes its profile on process exit.
+            let inherited = rustix::process::umask(Mode::from_raw_mode(0o077));
+            assert_eq!(inherited.as_raw_mode() as u32 & 0o777, 0o777);
+            drop(lock.unwrap());
         }
     }
 
