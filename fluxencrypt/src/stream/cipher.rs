@@ -345,6 +345,10 @@ impl Default for FileStreamCipher {
 }
 
 #[cfg(test)]
+#[path = "cipher_read_tests.rs"]
+mod read_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::keys::KeyPair;
