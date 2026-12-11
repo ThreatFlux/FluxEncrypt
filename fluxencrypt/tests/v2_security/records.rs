@@ -294,3 +294,38 @@ fn failed_file_authentication_never_publishes_partial_plaintext() {
     );
     assert_eq!(fs::read(&verified).unwrap(), plaintext);
 }
+
+#[cfg(windows)]
+#[test]
+fn long_windows_destinations_publish_encrypted_and_authenticated_files() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let dir = tempdir().unwrap();
+    let mut parent = dir.path().to_path_buf();
+    for _ in 0..4 {
+        parent.push("long-path-segment".repeat(5));
+    }
+    fs::create_dir_all(&parent).unwrap();
+    let input = dir.path().join("plain.txt");
+    let encrypted = parent.join("encrypted.fxe");
+    let decrypted = parent.join("decrypted.txt");
+    assert!(encrypted.as_os_str().encode_wide().count() > 260);
+    fs::write(&input, b"long-path plaintext").unwrap();
+
+    let pair = RecipientKeyPair::generate(RecipientSuite::P256).unwrap();
+    let cipher = V2Cipher::default();
+    cipher
+        .encrypt_file(&[pair.public_key().clone()], &input, &encrypted)
+        .unwrap();
+    cipher
+        .decrypt_file(pair.private_key(), &encrypted, &decrypted)
+        .unwrap();
+    assert_eq!(fs::read(&decrypted).unwrap(), b"long-path plaintext");
+    let encrypted_before = fs::read(&encrypted).unwrap();
+    assert!(
+        cipher
+            .encrypt_file(&[pair.public_key().clone()], &input, &encrypted)
+            .is_err()
+    );
+    assert_eq!(fs::read(&encrypted).unwrap(), encrypted_before);
+}

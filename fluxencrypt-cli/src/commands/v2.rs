@@ -159,7 +159,7 @@ pub fn decrypt_reader_to_file<R: Read>(
     output: &str,
 ) -> anyhow::Result<u64> {
     ensure_output_parent(output)?;
-    let destination = Path::new(output);
+    let destination = fluxencrypt::publication_path(Path::new(output))?;
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -167,7 +167,7 @@ pub fn decrypt_reader_to_file<R: Read>(
     let mut temp = fluxencrypt::secure_tempfile_in(parent)?;
     let bytes = cipher.decrypt_stream(private_key, reader, temp.as_file_mut())?;
     temp.as_file_mut().sync_all()?;
-    temp.persist_noclobber(destination)
+    temp.persist_noclobber(&destination)
         .map_err(|error| error.error)?;
     Ok(bytes)
 }
@@ -175,7 +175,7 @@ pub fn decrypt_reader_to_file<R: Read>(
 /// Publish authenticated blob plaintext without replacing an existing file.
 pub fn write_plaintext_noclobber(data: &[u8], output: &str) -> anyhow::Result<()> {
     ensure_output_parent(output)?;
-    let destination = Path::new(output);
+    let destination = fluxencrypt::publication_path(Path::new(output))?;
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -183,7 +183,7 @@ pub fn write_plaintext_noclobber(data: &[u8], output: &str) -> anyhow::Result<()
     let mut temp = fluxencrypt::secure_tempfile_in(parent)?;
     temp.write_all(data)?;
     temp.as_file_mut().sync_all()?;
-    temp.persist_noclobber(destination)
+    temp.persist_noclobber(&destination)
         .map_err(|error| error.error)?;
     Ok(())
 }

@@ -214,6 +214,7 @@ impl V2Cipher {
         kind: StagingKind,
         run: impl FnOnce(&mut File) -> Result<u64>,
     ) -> Result<u64> {
+        let destination = crate::publication_path(destination)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -224,7 +225,7 @@ impl V2Cipher {
         };
         let count = run(temp.as_file_mut())?;
         temp.as_file_mut().sync_all()?;
-        temp.persist_noclobber(destination)
+        temp.persist_noclobber(&destination)
             .map_err(|e| FluxError::from(e.error))?;
         Ok(count)
     }

@@ -64,7 +64,7 @@ pub use encryption::HybridCipher;
 pub use error::{FluxError, Result};
 // Internal CLI infrastructure; not part of the documented public API.
 #[doc(hidden)]
-pub use secure_temp::secure_tempfile_in;
+pub use secure_temp::{publication_path, secure_tempfile_in};
 pub use symmetric::SymmetricCipher;
 pub use v2::{
     RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, RecipientSuite, V2Cipher, V2Header,

@@ -68,6 +68,16 @@ fn protected_temp_handles_long_absolute_and_relative_paths() {
         assert!(path.exists());
         drop(temp);
         assert!(!path.exists());
+
+        let destination = parent.join("published-private.bin");
+        let publication = publication_path(&destination).unwrap();
+        let mut temp = secure_tempfile_in(publication.parent().unwrap()).unwrap();
+        temp.write_all(b"published private").unwrap();
+        temp.as_file_mut().sync_all().unwrap();
+        temp.persist_noclobber(&publication).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"published private");
+        assert_file_acl(&std::fs::File::open(&destination).unwrap(), true);
+        std::fs::remove_file(destination).unwrap();
     }
 }
 

@@ -1,7 +1,31 @@
 //! Private temporary files shared by core staging and CLI key export.
 
-#[cfg(not(windows))]
 use std::path::Path;
+use std::path::PathBuf;
+
+/// Resolve an existing parent once before creating a sibling staging file and
+/// publishing it. On Windows, canonicalization also supplies the verbatim path
+/// prefix needed by the final rename when the destination exceeds MAX_PATH.
+pub fn publication_path(destination: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = destination.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Missing destination filename",
+            )
+        })?;
+        Ok(std::fs::canonicalize(parent)?.join(name))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(destination.to_path_buf())
+    }
+}
 
 #[cfg(any(windows, test))]
 struct AccessAllowedAce<'a> {
