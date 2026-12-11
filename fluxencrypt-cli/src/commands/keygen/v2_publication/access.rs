@@ -30,6 +30,15 @@ fn linux_acl_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn linux_acl_supported(file: &File) -> io::Result<bool> {
+    match linux_acl_bytes(file) {
+        Ok(_) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn same_unix_access_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;

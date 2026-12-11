@@ -30,13 +30,15 @@ pub struct VerifyCommand {
 
 pub fn execute(cmd: VerifyCommand) -> CommandResult {
     let mut file = fs::File::open(&cmd.file)?;
-    let mut prefix = [0u8; 5];
-    file.read_exact(&mut prefix)?;
+    let prefix = read_dispatch_prefix(&mut file)?;
+    let is_raw_v2 = prefix.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC);
+    let is_encoded_v2 =
+        std::str::from_utf8(&prefix).is_ok_and(|text| text.trim_start().starts_with("RlhFM"));
     let reader = Cursor::new(prefix).chain(file);
-    if &prefix[..4] == fluxencrypt::v2::ENVELOPE_MAGIC {
+    if is_raw_v2 {
         return verify_v2(cmd, reader);
     }
-    if &prefix == b"RlhFM" {
+    if is_encoded_v2 {
         let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
         let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
         if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
@@ -64,6 +66,30 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
         "🎉".green().bold()
     );
     Ok(())
+}
+
+fn read_dispatch_prefix(file: &mut fs::File) -> anyhow::Result<Vec<u8>> {
+    let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
+    let mut prefix = Vec::new();
+    let mut whitespace_end = 0;
+    loop {
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte)?;
+        prefix.push(byte[0]);
+        if prefix.len() > encoded_limit {
+            anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+        }
+        match std::str::from_utf8(&prefix[whitespace_end..]) {
+            Ok(text) => {
+                whitespace_end += text.len() - text.trim_start().len();
+                if prefix.len() - whitespace_end >= 5 {
+                    return Ok(prefix);
+                }
+            }
+            Err(error) if error.error_len().is_some() => return Ok(prefix),
+            Err(_) => {}
+        }
+    }
 }
 
 fn verify_v2(cmd: VerifyCommand, mut reader: impl Read) -> CommandResult {

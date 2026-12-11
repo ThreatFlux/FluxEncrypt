@@ -137,21 +137,30 @@ fn test_v2_feedback_verify_accepts_default_base64_output() {
         .assert()
         .success();
 
-    cli()
-        .args(["verify", "--file"])
-        .arg(&encoded)
-        .args(["--key"])
-        .arg(dir.path().join("recipient.fek"))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Authenticated complete v2 file"));
-    cli()
-        .args(["verify", "--file"])
-        .arg(&encoded)
-        .arg("--structure-only")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("V2 header structure is valid"));
+    let prefixed = dir.path().join("ciphertext-prefixed.b64");
+    fs::write(
+        &prefixed,
+        format!("\n \t\u{a0}{}\n", fs::read_to_string(&encoded).unwrap()),
+    )
+    .unwrap();
+
+    for input in [&encoded, &prefixed] {
+        cli()
+            .args(["verify", "--file"])
+            .arg(input)
+            .args(["--key"])
+            .arg(dir.path().join("recipient.fek"))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Authenticated complete v2 file"));
+        cli()
+            .args(["verify", "--file"])
+            .arg(input)
+            .arg("--structure-only")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("V2 header structure is valid"));
+    }
 }
 
 #[test]
@@ -295,7 +304,8 @@ fn test_v2_feedback_blob_inputs_are_bounded() {
         .stderr(predicate::str::contains("V2 blob plaintext exceeds"));
 
     let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
-    let oversized_encoded = vec![b'A'; encoded_limit + 1];
+    let mut oversized_encoded = vec![b'A'; encoded_limit + 1];
+    oversized_encoded[..5].copy_from_slice(b"RlhFM");
     let input = dir.path().join("oversize.b64");
     fs::write(&input, &oversized_encoded).unwrap();
     cli()
@@ -303,6 +313,14 @@ fn test_v2_feedback_blob_inputs_are_bounded() {
         .arg(dir.path().join("recipient.fek"))
         .args(["--input"])
         .arg(&input)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("V2 base64 input exceeds"));
+
+    cli()
+        .args(["verify", "--file"])
+        .arg(&input)
+        .arg("--structure-only")
         .assert()
         .failure()
         .stderr(predicate::str::contains("V2 base64 input exceeds"));
