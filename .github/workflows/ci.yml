@@ -215,30 +215,55 @@ jobs:
       run: |
         set -euo pipefail
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli v2_private_key_acl_ -- --nocapture 2>&1 | tee acl-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' acl-test.log
+        grep -Fq 'test commands::keygen::tests::v2_private_key_acl_excludes_inherited_users_read ... ok' acl-test.log
     - name: Verify v2 keypair publication on Windows
       run: |
         set -euo pipefail
-        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli keygen::v2_publication::tests -- --nocapture 2>&1 | tee keypair-unit-test.log
-        grep -Eq 'test result: ok[.] 11 passed; 0 failed' keypair-unit-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli keygen::v2_publication -- --nocapture 2>&1 | tee keypair-unit-test.log
+        for test_name in \
+          tests::new_public_key_has_normal_file_permissions \
+          tests::forced_rotation_preserves_public_permissions \
+          tests::existing_public_path_must_be_regular_and_bounded \
+          tests::same_basename_is_locked_across_distinct_handles \
+          lock_tests::different_basenames_have_independent_locks \
+          tests::long_public_basename_has_a_bounded_lock_filename \
+          tests::windows_case_aliases_share_keygen_lock \
+          tests::failed_private_publication_restores_previous_public_key \
+          tests::forced_rotation_failure_keeps_previous_pair \
+          tests::rollback_failure_retains_public_backup_for_recovery \
+          tests::absent_public_path_cannot_be_clobbered_after_check; do
+          if ! grep -Fq "test commands::keygen::v2_publication::$test_name ... ok" keypair-unit-test.log; then
+            echo "::error::Required Windows keygen test missing or failed: $test_name"
+            exit 1
+          fi
+        done
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_keygen_publication -- --nocapture 2>&1 | tee keypair-cli-test.log
-        grep -Eq 'test result: ok[.] 3 passed; 0 failed' keypair-cli-test.log
+        for test_name in \
+          simultaneous_nonforce_keygen_keeps_a_matching_pair \
+          simultaneous_forced_rotations_keep_a_matching_pair \
+          publishes_private_and_public_keys_beyond_max_path; do
+          if ! grep -Fq "test $test_name ... ok" keypair-cli-test.log; then
+            echo "::error::Required Windows keygen CLI test missing or failed: $test_name"
+            exit 1
+          fi
+        done
     - name: Verify CLI plaintext output ACL on Windows
       run: |
         set -euo pipefail
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_windows_acl_regressions plaintext_output_has_private_acl -- --nocapture 2>&1 | tee cli-plaintext-acl-test.log
-        grep -Eq 'test result: ok[.] 2 passed; 0 failed' cli-plaintext-acl-test.log
+        grep -Fq 'test test_v2_feedback_base64_plaintext_output_has_private_acl ... ok' cli-plaintext-acl-test.log
+        grep -Fq 'test test_v2_feedback_binary_plaintext_output_has_private_acl ... ok' cli-plaintext-acl-test.log
     - name: Verify secure temp ACL decisions and staging on Windows
       run: |
         set -euo pipefail
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib secure_temp::tests::private_acl_coalesces_equal_sids -- --exact --nocapture 2>&1 | tee sid-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' sid-test.log
+        grep -Fq 'test secure_temp::tests::private_acl_coalesces_equal_sids ... ok' sid-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib secure_temp::tests::protected_temp_handles_long_absolute_and_relative_paths -- --exact --nocapture 2>&1 | tee long-path-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' long-path-test.log
+        grep -Fq 'test secure_temp::tests::protected_temp_handles_long_absolute_and_relative_paths ... ok' long-path-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --test v2_security records::long_windows_destinations_publish_encrypted_and_authenticated_files -- --exact --nocapture 2>&1 | tee long-path-v2-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' long-path-v2-test.log
+        grep -Fq 'test records::long_windows_destinations_publish_encrypted_and_authenticated_files ... ok' long-path-v2-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib v2::tests::staging_regressions::stage_file_acl_excludes_inherited_users_read_before_plaintext -- --exact --nocapture 2>&1 | tee staging-acl-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' staging-acl-test.log
+        grep -Fq 'test v2::tests::staging_regressions::stage_file_acl_excludes_inherited_users_read_before_plaintext ... ok' staging-acl-test.log
 
   cross-compile-macos:
     name: Cross Compile (macOS)
@@ -273,7 +298,7 @@ jobs:
       run: |
         set -euo pipefail
         cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli macos_normalization_aliases_share_keygen_lock -- --nocapture 2>&1 | tee macos-lock-alias-test.log
-        grep -Eq 'test result: ok[.] 1 passed; 0 failed' macos-lock-alias-test.log
+        grep -Fq 'test commands::keygen::v2_publication::tests::macos_normalization_aliases_share_keygen_lock ... ok' macos-lock-alias-test.log
 
   benchmark:
     permissions:

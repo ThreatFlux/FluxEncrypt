@@ -117,8 +117,9 @@ Indices start at zero and are strictly sequential. The terminal index equals
 the data-record count and its 16-byte plaintext is
 `data_record_count:u64 | total_plaintext_bytes:u64`. The terminal is mandatory,
 and any bytes after it are an error. Every data record is 1–`chunk_size` bytes.
-Segments stop before 2²⁴ data records or 2⁴⁰ plaintext bytes; callers must
-start a new segment with a new DEK and file ID rather than resume an old one.
+Segments allow at most 2²⁴ data records and 2⁴⁰ plaintext bytes, including
+those exact limits. Callers must start a new segment with a new DEK and file ID
+rather than resume an old one.
 The record cap stays below the 2²⁴·⁵ AES-GCM messages-per-key guidance in
 [RFC 9053 §4.1.1](https://www.rfc-editor.org/rfc/rfc9053.html#section-4.1.1);
 the 1 TiB aggregate plaintext cap is a separate product limit.
@@ -194,10 +195,12 @@ policy. Reject a repeated `file_id` within a log.
 
 Before trusting playback, verify the authorized signer, each entry's
 signature, consecutive sequence and previous-entry hash, and the expected
-trusted head. Then check the exact envelope length and SHA-256, decrypt to a
-staged destination, require successful terminal and EOF validation, and
-compare the authenticated v2 `file_id` with the signed entry. Release or
-process plaintext only after these checks pass. When reading only a suffix,
+trusted head. Copy the complete envelope into a private, immutable snapshot
+that untrusted writers cannot modify. Check the exact envelope length and
+SHA-256 of that snapshot, then decrypt that same snapshot to a staged
+destination. Require successful terminal and EOF validation, and compare the
+authenticated v2 `file_id` with the signed entry. Release or process plaintext
+only after these checks pass. When reading only a suffix,
 start from a separately trusted checkpoint with its sequence and entry hash.
 
 The envelope alone cannot detect a deleted final segment or replay of a
@@ -222,7 +225,11 @@ segments; only writer authentication and trusted sequence state address this.
 Legacy RSA key and ciphertext readers remain available explicitly. A v2
 ciphertext is recognized by `FXE2`, parsed as v2, and never retried as RSA
 after any v2 error. Re-encrypt legacy data into v2 with a new recipient key
-bundle and fresh DEK; compare complete authenticated plaintext before retiring
-old ciphertext or keys. Rotate recipients by decrypting and writing a new v2
-segment with fresh key material and updated trusted manifest. Retain old private
-keys only as long as historical ciphertext access requires them.
+bundle and fresh DEK. A legacy RSA stream truncated at a record boundary may
+decrypt successfully to only an authenticated prefix. Before retiring the old
+ciphertext or keys, establish completeness against an independent trusted
+original or a previously recorded expected plaintext length and digest; a
+legacy-to-v2 round trip alone cannot establish it. Rotate recipients by
+decrypting and writing a new v2 segment with fresh key material and updated
+trusted manifest. Retain old private keys as long as historical ciphertext
+access requires them.
