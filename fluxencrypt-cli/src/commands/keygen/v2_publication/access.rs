@@ -41,7 +41,7 @@ fn same_unix_access_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata
 #[cfg(target_os = "linux")]
 pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
     use rustix::fs::{self, Gid, Uid, XattrFlags};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
 
     let original = source.metadata()?;
     let original_acl = linux_acl_bytes(source)?;
