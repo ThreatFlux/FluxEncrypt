@@ -136,10 +136,20 @@ fn required_lock_group(
 }
 
 fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> io::Result<OwnedFd> {
+    create_lock_directory(parent, desired)?;
+    let directory = open_lock_directory_handle(parent)?;
+    repair_lock_directory(parent, &directory, desired, group)?;
+    Ok(directory)
+}
+
+fn create_lock_directory(parent: &OwnedFd, desired: Mode) -> io::Result<()> {
     match fs::mkdirat(parent, LOCK_DIRECTORY, desired) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(error) => return Err(error.into()),
+        Ok(()) | Err(Errno::EXIST) => Ok(()),
+        Err(error) => Err(error.into()),
     }
+}
+
+fn open_lock_directory_handle(parent: &OwnedFd) -> io::Result<OwnedFd> {
     let open = || {
         fs::openat(
             parent,
@@ -148,8 +158,8 @@ fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> i
             Mode::empty(),
         )
     };
-    let directory = match open() {
-        Ok(directory) => directory,
+    match open() {
+        Ok(directory) => Ok(directory),
         Err(Errno::ACCESS | Errno::PERM) => {
             // On macOS O_SEARCH cannot open an owner-created mode-000 directory.
             // Recover its owner access without changing the process-wide umask.
@@ -160,43 +170,62 @@ fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> i
                     bootstrap_macos_directory(parent)?;
                 }
             }
+            retry_access(open)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn repair_lock_directory(
+    parent: &OwnedFd,
+    directory: &OwnedFd,
+    desired: Mode,
+    group: Option<Gid>,
+) -> io::Result<()> {
+    let stat = fs::fstat(directory)?;
+    let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
+    if stat.st_mode as u64 & 0o7777 == desired.as_raw_mode() as u64 && !needs_group {
+        return Ok(());
+    }
+    if stat.st_uid == geteuid().as_raw() {
+        let identity = (stat.st_dev as u64, stat.st_ino as u64);
+        repair_owned_lock_directory(parent, directory, identity, desired, group)
+    } else {
+        repair_or_wait(directory, desired, group, "directory")
+    }
+}
+
+fn repair_owned_lock_directory(
+    parent: &OwnedFd,
+    directory: &OwnedFd,
+    identity: (u64, u64),
+    desired: Mode,
+    group: Option<Gid>,
+) -> io::Result<()> {
+    let open = || {
+        fs::openat(
+            parent,
+            LOCK_DIRECTORY,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let writable = match open() {
+        Ok(writable) => writable,
+        Err(Errno::ACCESS | Errno::PERM) => {
+            bootstrap_directory_owner_access(parent, directory)?;
             retry_access(open)?
         }
         Err(error) => return Err(error.into()),
     };
-    let stat = fs::fstat(&directory)?;
-    let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
-    if stat.st_mode as u64 & 0o7777 != desired.as_raw_mode() as u64 || needs_group {
-        if stat.st_uid == geteuid().as_raw() {
-            let repair = || {
-                fs::openat(
-                    parent,
-                    LOCK_DIRECTORY,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-            };
-            let writable = match repair() {
-                Ok(writable) => writable,
-                Err(Errno::ACCESS | Errno::PERM) => {
-                    bootstrap_directory_owner_access(parent, &directory)?;
-                    retry_access(repair)?
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let writable_stat = fs::fstat(&writable)?;
-            if (writable_stat.st_dev, writable_stat.st_ino) != (stat.st_dev, stat.st_ino) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "keygen lock directory changed during permission repair",
-                ));
-            }
-            repair_or_wait(&writable, desired, group, "directory")?;
-        } else {
-            repair_or_wait(&directory, desired, group, "directory")?;
-        }
+    let actual = fs::fstat(&writable)?;
+    if (actual.st_dev as u64, actual.st_ino as u64) != identity {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "keygen lock directory changed during permission repair",
+        ));
     }
-    Ok(directory)
+    repair_or_wait(&writable, desired, group, "directory")
 }
 
 #[cfg(target_os = "linux")]

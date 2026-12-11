@@ -227,7 +227,12 @@ fn stage_public(path: &Path, bytes: &[u8], source: Option<&File>) -> io::Result<
             let probe = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o666))
                 .tempfile_in(parent)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             access::copy_unix_access(probe.as_file(), temporary.as_file())?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            temporary
+                .as_file()
+                .set_permissions(probe.as_file().metadata()?.permissions())?;
         }
         temporary.as_file().sync_all()?;
     }
