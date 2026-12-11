@@ -224,19 +224,10 @@ fn run_one_writer_fifo_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let fifo_path = fifo.to_path_buf();
-    let (release_writer, writer_released) = std::sync::mpsc::channel();
     // A nonblocking writer can stop at the deadline even if the child exits
     // before ever opening its FIFO reader.
-    let writer = thread::spawn(move || {
-        write_fifo_payload(
-            fifo_path,
-            payload,
-            deadline,
-            unlink_after_open,
-            hold_writer_open.then_some(writer_released),
-        )
-    });
+    let (release_writer, writer) =
+        spawn_fifo_writer(fifo, payload, deadline, unlink_after_open, hold_writer_open);
 
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -258,6 +249,31 @@ fn run_one_writer_fifo_with_timeout(
         writer_result.unwrap();
     }
     output
+}
+
+#[cfg(unix)]
+fn spawn_fifo_writer(
+    fifo: &Path,
+    payload: Vec<u8>,
+    deadline: std::time::Instant,
+    unlink_after_open: bool,
+    hold_writer_open: bool,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
+    let fifo_path = fifo.to_path_buf();
+    let (release_writer, writer_released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        write_fifo_payload(
+            fifo_path,
+            payload,
+            deadline,
+            unlink_after_open,
+            hold_writer_open.then_some(writer_released),
+        )
+    });
+    (release_writer, writer)
 }
 
 #[cfg(unix)]
