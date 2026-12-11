@@ -39,18 +39,22 @@ fn same_unix_access_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
-    use rustix::fs::{self, Gid, Uid, XattrFlags};
+fn copy_linux_owner_group(original: &std::fs::Metadata, destination: &File) -> io::Result<()> {
+    use rustix::fs::{self, Gid, Uid};
     use std::os::unix::fs::MetadataExt;
 
-    let original = source.metadata()?;
-    let original_acl = linux_acl_bytes(source)?;
     let staged = destination.metadata()?;
     let owner = (original.uid() != staged.uid()).then(|| Uid::from_raw(original.uid()));
     let group = (original.gid() != staged.gid()).then(|| Gid::from_raw(original.gid()));
     if owner.is_some() || group.is_some() {
         fs::fchown(destination, owner, group)?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_linux_acl(destination: &File, original_acl: Option<&[u8]>) -> io::Result<()> {
+    use rustix::fs::{self, XattrFlags};
 
     // NamedTempFile may inherit a default ACL from its directory. Remove it
     // before applying the source policy so its named entries cannot survive a
@@ -59,9 +63,18 @@ pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<
     if linux_acl_bytes(destination)?.is_some() {
         fs::fremovexattr(destination, LINUX_ACCESS_ACL)?;
     }
-    if let Some(bytes) = original_acl.as_ref() {
+    if let Some(bytes) = original_acl {
         fs::fsetxattr(destination, LINUX_ACCESS_ACL, bytes, XattrFlags::empty())?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
+    let original = source.metadata()?;
+    let original_acl = linux_acl_bytes(source)?;
+    copy_linux_owner_group(&original, destination)?;
+    copy_linux_acl(destination, original_acl.as_deref())?;
     destination.set_permissions(original.permissions())?;
 
     if !same_unix_access_metadata(&destination.metadata()?, &original)
