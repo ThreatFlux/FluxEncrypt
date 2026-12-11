@@ -8,6 +8,13 @@ use std::io;
 const LINUX_ACCESS_ACL: &str = "system.posix_acl_access";
 
 #[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+enum LinuxAclPolicy {
+    Enabled(Option<Vec<u8>>),
+    Disabled,
+}
+
+#[cfg(target_os = "linux")]
 fn linux_acl_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
     use rustix::fs;
     use rustix::io::Errno;
@@ -32,9 +39,19 @@ fn linux_acl_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn linux_acl_supported(file: &File) -> io::Result<bool> {
+    Ok(matches!(
+        linux_acl_policy(file)?,
+        LinuxAclPolicy::Enabled(_)
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_acl_policy(file: &File) -> io::Result<LinuxAclPolicy> {
     match linux_acl_bytes(file) {
-        Ok(_) => Ok(true),
-        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(false),
+        Ok(acl) => Ok(LinuxAclPolicy::Enabled(acl)),
+        Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            Ok(LinuxAclPolicy::Disabled)
+        }
         Err(error) => Err(error),
     }
 }
@@ -80,16 +97,39 @@ fn copy_linux_acl(destination: &File, original_acl: Option<&[u8]>) -> io::Result
 
 #[cfg(target_os = "linux")]
 pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
+    copy_linux_access_with_policy(source, destination, linux_acl_policy)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_linux_access_with_policy(
+    source: &File,
+    destination: &File,
+    acl_policy: impl Fn(&File) -> io::Result<LinuxAclPolicy>,
+) -> io::Result<()> {
     let original = source.metadata()?;
-    let original_acl = linux_acl_bytes(source)?;
-    copy_linux_owner_group(&original, destination)?;
-    copy_linux_acl(destination, original_acl.as_deref())?;
+    let original_acl = acl_policy(source)?;
+    let destination_acl = acl_policy(destination)?;
+    match (&original_acl, &destination_acl) {
+        (LinuxAclPolicy::Enabled(acl), LinuxAclPolicy::Enabled(_)) => {
+            copy_linux_owner_group(&original, destination)?;
+            copy_linux_acl(destination, acl.as_deref())?;
+        }
+        (LinuxAclPolicy::Disabled, LinuxAclPolicy::Disabled) => {
+            copy_linux_owner_group(&original, destination)?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "public key ACL support differs between source and staged files",
+            ));
+        }
+    }
     destination.set_permissions(original.permissions())?;
 
     if !same_unix_access_metadata(&destination.metadata()?, &original)
-        || linux_acl_bytes(destination)? != original_acl
+        || acl_policy(destination)? != original_acl
         || !same_unix_access_metadata(&source.metadata()?, &original)
-        || linux_acl_bytes(source)? != original_acl
+        || acl_policy(source)? != original_acl
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -97,6 +137,60 @@ pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_policy_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn acl_disabled_staged_and_backup_files_copy_owner_group_and_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("source.pub");
+        std::fs::write(&source_path, b"public key").unwrap();
+        std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let source = File::open(&source_path).unwrap();
+        let expected = source.metadata().unwrap();
+
+        // Simulate a noacl mount's query result while exercising real fchown,
+        // fchmod, and metadata checks for both replacement and rollback files.
+        for name in ["staged.pub", "backup.pub"] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"public key").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let destination = File::open(&path).unwrap();
+            copy_linux_access_with_policy(&source, &destination, |_| Ok(LinuxAclPolicy::Disabled))
+                .unwrap();
+            let actual = destination.metadata().unwrap();
+            assert_eq!(
+                (actual.uid(), actual.gid(), actual.mode() & 0o7777),
+                (expected.uid(), expected.gid(), expected.mode() & 0o7777)
+            );
+        }
+    }
+
+    #[test]
+    fn acl_disabled_source_rejects_acl_enabled_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("source.pub");
+        let destination_path = directory.path().join("staged.pub");
+        std::fs::write(&source_path, b"public key").unwrap();
+        std::fs::write(&destination_path, b"public key").unwrap();
+        let source = File::open(&source_path).unwrap();
+        let destination = File::open(&destination_path).unwrap();
+        let source_fd = source.as_raw_fd();
+        let error = copy_linux_access_with_policy(&source, &destination, |file| {
+            if file.as_raw_fd() == source_fd {
+                Ok(LinuxAclPolicy::Disabled)
+            } else {
+                Ok(LinuxAclPolicy::Enabled(None))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[cfg(target_os = "macos")]

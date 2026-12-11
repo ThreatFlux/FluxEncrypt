@@ -80,9 +80,17 @@ fn directory_open_flags() -> OFlags {
 fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
     let group_access = parent_mode & 0o030 == 0o030;
     let other_access = parent_mode & 0o003 == 0o003;
+    // When both classes may publish, the lock directory can have a different
+    // GID from the output directory. Listing must be allowed to both classes
+    // or neither; otherwise its key basenames leak to the wrong group.
+    let directory_read = if group_access && other_access && parent_mode & 0o044 != 0o044 {
+        0
+    } else {
+        parent_mode & 0o044
+    };
     let directory = 0o700
         | if group_access {
-            0o030 | (parent_mode & 0o040)
+            0o030 | (directory_read & 0o040)
         } else {
             0
         }
@@ -94,7 +102,7 @@ fn desired_modes(parent_mode: u32) -> (Mode, Mode, bool) {
             0
         }
         | if other_access {
-            0o003 | (parent_mode & 0o004)
+            0o003 | (directory_read & 0o004)
         } else {
             0
         }
@@ -441,6 +449,26 @@ mod tests {
                 & 0o7777,
             0o666
         );
+    }
+
+    #[test]
+    fn mixed_read_classes_do_not_expose_lock_basenames() {
+        for parent_mode in [0o773, 0o737] {
+            let (directory, file, group_access) = desired_modes(parent_mode);
+            assert!(group_access);
+            assert_eq!(directory.as_raw_mode() as u64, 0o1733);
+            assert_eq!(file.as_raw_mode() as u64, 0o666);
+
+            let output = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(parent_mode))
+                .unwrap();
+            drop(lock_keygen_basename(&output.path().join("recipient.pub")).unwrap());
+            let lock_dir = output.path().join(LOCK_DIRECTORY);
+            assert_eq!(
+                std::fs::metadata(lock_dir).unwrap().permissions().mode() & 0o7777,
+                0o1733
+            );
+        }
     }
 
     #[test]

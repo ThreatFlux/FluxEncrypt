@@ -18,8 +18,9 @@ const ACL_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_defau
 #[cfg(target_os = "linux")]
 pub(super) fn reject_extended_acl(fd: &impl AsFd, kind: &'static str) -> io::Result<()> {
     // Parent and lock directories use O_PATH so they need no directory read
-    // permission. /proc/self/fd resolves the pinned descriptor, not a new
-    // traversal through a replaceable output directory entry.
+    // permission. Linux fgetxattr rejects O_PATH with EBADF, so procfs is
+    // needed to inspect the pinned inode without re-traversing a replaceable
+    // output directory entry.
     let pinned = format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd());
     for name in ACL_NAMES {
         match fs::getxattr_query(pinned.as_str(), name) {
@@ -30,6 +31,12 @@ pub(super) fn reject_extended_acl(fd: &impl AsFd, kind: &'static str) -> io::Res
                 ));
             }
             Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+            Err(Errno::NOENT | Errno::NOTDIR) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Linux keygen needs procfs at /proc/self/fd to inspect pinned ACLs",
+                ));
+            }
             Err(error) => return Err(error.into()),
         }
     }
