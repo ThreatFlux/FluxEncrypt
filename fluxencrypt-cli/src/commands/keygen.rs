@@ -626,12 +626,31 @@ mod tests {
 
     #[cfg(windows)]
     fn expected_current_acl_ace_count() -> u32 {
+        use windows_sys::Win32::Security::{TOKEN_USER, WinLocalSystemSid};
+
+        let user = current_user_sid_buffer();
+        // SAFETY: GetTokenInformation filled the aligned TOKEN_USER buffer.
+        let user_sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+        assert!(!user_sid.is_null());
+        let system = well_known_sid(WinLocalSystemSid);
+        // SAFETY: Both SID buffers remain live and contain valid SIDs.
+        if unsafe {
+            windows_sys::Win32::Security::EqualSid(user_sid, system.as_ptr().cast_mut().cast())
+        } != 0
+        {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_user_sid_buffer() -> Vec<usize> {
         use std::mem::size_of;
         use std::ptr::null_mut;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::Security::{
-            CreateWellKnownSid, GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
-            TOKEN_USER, TokenUser, WinLocalSystemSid,
+            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -668,52 +687,45 @@ mod tests {
             },
             0
         );
-        // SAFETY: Successful GetTokenInformation populated TOKEN_USER at this aligned start.
-        let user_sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
-        assert!(!user_sid.is_null());
+        user
+    }
 
-        let mut system = [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
-        let mut system_bytes = SECURITY_MAX_SID_SIZE;
+    #[cfg(windows)]
+    fn well_known_sid(kind: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<usize> {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE};
+
+        let mut sid = vec![0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        let mut bytes = SECURITY_MAX_SID_SIZE;
         // SAFETY: The aligned buffer has SECURITY_MAX_SID_SIZE writable bytes.
         assert_ne!(
-            unsafe {
-                CreateWellKnownSid(
-                    WinLocalSystemSid,
-                    null_mut(),
-                    system.as_mut_ptr().cast(),
-                    &mut system_bytes,
-                )
-            },
+            unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut bytes) },
             0
         );
-        // SAFETY: Both SID buffers are valid and remain live through this comparison.
-        if unsafe { windows_sys::Win32::Security::EqualSid(user_sid, system.as_mut_ptr().cast()) }
-            != 0
-        {
-            1
-        } else {
-            2
+        sid
+    }
+
+    #[cfg(windows)]
+    struct Descriptor(*mut std::ffi::c_void);
+
+    #[cfg(windows)]
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocates this descriptor with LocalAlloc.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
         }
     }
 
     #[cfg(windows)]
-    #[test]
-    fn v2_private_key_acl_excludes_inherited_users_read() {
-        use std::ffi::c_void;
-        use std::mem::{align_of, size_of};
-        use std::os::windows::io::AsRawHandle;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-        use windows_sys::Win32::Security::{
-            ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
-            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-            GetSecurityDescriptorControl, GetSecurityDescriptorLength, IsValidAcl,
-            IsValidSecurityDescriptor, SE_DACL_PROTECTED, SE_SELF_RELATIVE, SECURITY_MAX_SID_SIZE,
-            WinBuiltinUsersSid,
-        };
-        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    struct AclSnapshot {
+        control: u16,
+        ace_count: u32,
+        bytes: Vec<u8>,
+    }
 
+    #[cfg(windows)]
+    fn private_key_file_on_inherited_users_directory() -> (tempfile::TempDir, std::fs::File) {
         let directory = tempfile::tempdir().unwrap();
         let grant = std::process::Command::new("icacls")
             .arg(directory.path())
@@ -725,16 +737,24 @@ mod tests {
             "icacls failed: {}",
             String::from_utf8_lossy(&grant.stderr)
         );
-
         let path = directory.path().join("recipient.fek");
         write_private_bytes_securely(&path, b"private test bytes").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"private test bytes");
+        (directory, std::fs::File::open(&path).unwrap())
+    }
 
-        let file = std::fs::File::open(&path).unwrap();
+    #[cfg(windows)]
+    fn read_file_descriptor(
+        file: &std::fs::File,
+    ) -> (Descriptor, *mut windows_sys::Win32::Security::ACL) {
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
+
         let mut dacl: *mut ACL = null_mut();
-        let mut descriptor: *mut c_void = null_mut();
-        // SAFETY: The file handle is valid; Windows allocates descriptor and
-        // points dacl into it. Both remain live through the assertions below.
+        let mut descriptor = null_mut();
+        // SAFETY: The file handle is valid and output pointers are writable.
         let status = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle().cast(),
@@ -747,37 +767,36 @@ mod tests {
                 &mut descriptor,
             )
         };
+        let owner = Descriptor(descriptor);
         assert_eq!(status, 0);
-        struct Descriptor(*mut c_void);
-        impl Drop for Descriptor {
-            fn drop(&mut self) {
-                // SAFETY: GetSecurityInfo allocated this with LocalAlloc.
-                unsafe { LocalFree(self.0) };
-            }
-        }
-        let _descriptor = Descriptor(descriptor);
-        assert!(!descriptor.is_null());
-        assert!(!dacl.is_null());
+        assert!(!owner.0.is_null() && !dacl.is_null());
+        (owner, dacl)
+    }
 
+    #[cfg(windows)]
+    fn descriptor_control(descriptor: &Descriptor) -> u16 {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_SELF_RELATIVE};
         let mut control = 0u16;
         let mut revision = 0u32;
-        // SAFETY: descriptor is a valid security descriptor returned above.
+        // SAFETY: GetSecurityInfo returned this live descriptor.
         assert_ne!(
-            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
             0
         );
-        assert_ne!(
-            control & SE_DACL_PROTECTED,
-            0,
-            "private file inherited its parent ACL"
-        );
         assert_ne!(control & SE_SELF_RELATIVE, 0);
-        // SAFETY: Both pointers came from the live GetSecurityInfo descriptor.
-        assert_ne!(unsafe { IsValidSecurityDescriptor(descriptor) }, 0);
-        assert_ne!(unsafe { IsValidAcl(dacl) }, 0);
+        control
+    }
 
+    #[cfg(windows)]
+    fn acl_information(
+        dacl: *mut windows_sys::Win32::Security::ACL,
+    ) -> windows_sys::Win32::Security::ACL_SIZE_INFORMATION {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::{
+            ACL_SIZE_INFORMATION, AclSizeInformation, GetAclInformation,
+        };
         let mut info = ACL_SIZE_INFORMATION::default();
-        // SAFETY: dacl points inside the live descriptor and info is writable.
+        // SAFETY: dacl points into the live descriptor and info is writable.
         assert_ne!(
             unsafe {
                 GetAclInformation(
@@ -789,55 +808,91 @@ mod tests {
             },
             0
         );
-        // The user and SYSTEM are the same principal when this test runs as
-        // LocalSystem, so the protected DACL correctly contains one ACE.
-        assert_eq!(
-            info.AceCount,
-            expected_current_acl_ace_count(),
-            "private file must grant only user and SYSTEM"
-        );
+        info
+    }
 
-        let mut users_sid = [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
-        let mut users_sid_len = SECURITY_MAX_SID_SIZE;
-        // SAFETY: This aligned buffer has SECURITY_MAX_SID_SIZE bytes.
-        assert_ne!(
-            unsafe {
-                CreateWellKnownSid(
-                    WinBuiltinUsersSid,
-                    null_mut(),
-                    users_sid.as_mut_ptr().cast(),
-                    &mut users_sid_len,
-                )
-            },
-            0
-        );
-        // SAFETY: The self-relative descriptor is live and validated above.
-        let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
-        let descriptor_start = descriptor as usize;
+    #[cfg(windows)]
+    fn copy_acl_bytes(
+        descriptor: &Descriptor,
+        dacl: *mut windows_sys::Win32::Security::ACL,
+        info: &windows_sys::Win32::Security::ACL_SIZE_INFORMATION,
+    ) -> Vec<u8> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::{ACL, GetSecurityDescriptorLength};
+        // SAFETY: The self-relative descriptor is live and validated by read_acl_snapshot.
+        let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor.0) } as usize;
+        let descriptor_start = descriptor.0 as usize;
         let acl_start = dacl as usize;
         let descriptor_end = descriptor_start.checked_add(descriptor_len).unwrap();
         let acl_len = info.AclBytesInUse as usize;
         let acl_end = acl_start.checked_add(acl_len).unwrap();
         assert!(acl_len >= size_of::<ACL>());
         assert!(acl_start >= descriptor_start && acl_end <= descriptor_end);
-        // SAFETY: The ACL header is inside the descriptor range just checked.
+        // SAFETY: The complete ACL header is in the validated descriptor range.
         assert!(acl_len <= unsafe { (*dacl).AclSize as usize });
         // SAFETY: The used ACL bytes lie inside the live descriptor allocation.
-        let acl_bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl_len) };
-        for index in 0..info.AceCount {
-            let mut ace = null_mut();
-            // SAFETY: index is within the ACL's reported ACE count.
-            assert_ne!(unsafe { GetAce(dacl, index, &mut ace) }, 0);
-            let ace_start = ace as usize;
-            assert!(ace_start.is_multiple_of(align_of::<u32>()));
-            let ace_offset = ace_start.checked_sub(acl_start).unwrap();
-            assert!(ace_offset >= size_of::<ACL>());
-            let sid_bytes = checked_private_ace_sid(acl_bytes, ace_offset, FILE_ALL_ACCESS)
+        unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl_len).to_vec() }
+    }
+
+    #[cfg(windows)]
+    fn read_acl_snapshot(file: &std::fs::File) -> AclSnapshot {
+        use windows_sys::Win32::Security::{IsValidAcl, IsValidSecurityDescriptor};
+        let (descriptor, dacl) = read_file_descriptor(file);
+        let control = descriptor_control(&descriptor);
+        // SAFETY: Both pointers came from the live GetSecurityInfo descriptor.
+        assert_ne!(unsafe { IsValidSecurityDescriptor(descriptor.0) }, 0);
+        assert_ne!(unsafe { IsValidAcl(dacl) }, 0);
+        let info = acl_information(dacl);
+        let bytes = copy_acl_bytes(&descriptor, dacl, &info);
+        AclSnapshot {
+            control,
+            ace_count: info.AceCount,
+            bytes,
+        }
+    }
+
+    #[cfg(windows)]
+    fn private_acl_sids(snapshot: &AclSnapshot) -> Vec<&[u8]> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::ACL;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        let mut offset = size_of::<ACL>();
+        let mut sids = Vec::new();
+        for _ in 0..snapshot.ace_count {
+            let header = snapshot
+                .bytes
+                .get(offset..offset.checked_add(4).unwrap())
+                .unwrap();
+            let ace_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+            let sid = checked_private_ace_sid(&snapshot.bytes, offset, FILE_ALL_ACCESS)
                 .expect("private ACL contains a malformed access-allowed ACE");
-            let sid = sid_bytes.as_ptr().cast_mut().cast::<c_void>();
-            // SAFETY: The SID was checked to fit in the live ACL and has a valid
-            // revision and subauthority count; users_sid is a well-known SID.
-            assert_eq!(unsafe { EqualSid(sid, users_sid.as_mut_ptr().cast()) }, 0);
+            sids.push(sid);
+            offset = offset.checked_add(ace_len).unwrap();
+        }
+        assert_eq!(offset, snapshot.bytes.len());
+        sids
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2_private_key_acl_excludes_inherited_users_read() {
+        use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+        // S-1-5-32-545 (BUILTIN\Users), encoded as a Windows SID.
+        const BUILTIN_USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+        let (_directory, file) = private_key_file_on_inherited_users_directory();
+        let snapshot = read_acl_snapshot(&file);
+        assert_ne!(
+            snapshot.control & SE_DACL_PROTECTED,
+            0,
+            "private file inherited its parent ACL"
+        );
+        // The user and SYSTEM are the same principal when this test runs as LocalSystem.
+        assert_eq!(snapshot.ace_count, expected_current_acl_ace_count());
+        for sid_bytes in private_acl_sids(&snapshot) {
+            assert_ne!(
+                sid_bytes, BUILTIN_USERS_SID,
+                "private ACL grants BUILTIN Users"
+            );
         }
     }
 
