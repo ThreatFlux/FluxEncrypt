@@ -23,6 +23,12 @@ pub(super) struct ExistingTargets {
     private: bool,
 }
 
+struct PublicationTargets<'a> {
+    public: &'a Path,
+    private: &'a Path,
+    existing: ExistingTargets,
+}
+
 impl ExistingTargets {
     pub(super) fn inspect(public: &Path, private: &Path) -> io::Result<Self> {
         let public_exists = match fs::symlink_metadata(public) {
@@ -115,9 +121,11 @@ pub(super) fn write_v2_keypair(
         staged_public,
         staged_private,
         backup,
-        public_path,
-        private_path,
-        existing,
+        PublicationTargets {
+            public: public_path,
+            private: private_path,
+            existing,
+        },
         persist,
     )
 }
@@ -126,14 +134,14 @@ fn publish_staged(
     staged_public: NamedTempFile,
     staged_private: NamedTempFile,
     backup: Option<NamedTempFile>,
-    public_path: &Path,
-    private_path: &Path,
-    existing: ExistingTargets,
+    targets: PublicationTargets<'_>,
     publish_private: impl FnOnce(NamedTempFile, &Path, bool) -> io::Result<File>,
 ) -> anyhow::Result<()> {
-    persist(staged_public, public_path, existing.public)?;
-    if let Err(private_error) = publish_private(staged_private, private_path, existing.private) {
-        if let Err(rollback_error) = rollback_public(public_path, backup) {
+    persist(staged_public, targets.public, targets.existing.public)?;
+    if let Err(private_error) =
+        publish_private(staged_private, targets.private, targets.existing.private)
+    {
+        if let Err(rollback_error) = rollback_public(targets.public, backup) {
             return Err(anyhow::anyhow!(
                 "Private key publication failed: {private_error}; public key rollback failed: {rollback_error}"
             ));
@@ -337,7 +345,17 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(mode(&public), expected_mode);
         #[cfg(windows)]
-        assert_eq!(acl(&public), expected_acl);
+        {
+            // Windows may mark the same effective ACEs as inherited or explicit
+            // depending on how the temporary directory was created.
+            let effective_acl = |entries: Vec<String>| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.replace("(I)", ""))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(effective_acl(acl(&public)), effective_acl(expected_acl));
+        }
         assert_eq!(fs::read(&public).unwrap(), pair.public_key().to_bytes());
     }
 
@@ -471,9 +489,11 @@ mod tests {
             staged_public,
             staged_private,
             Some(backup),
-            &public,
-            &private,
-            existing,
+            PublicationTargets {
+                public: &public,
+                private: &private,
+                existing,
+            },
             |_, _, _| Err(io::Error::other("injected private publication failure")),
         );
         assert!(result.is_err());
@@ -500,9 +520,11 @@ mod tests {
             staged_public,
             staged_private,
             Some(backup),
-            &public,
-            &private,
-            existing,
+            PublicationTargets {
+                public: &public,
+                private: &private,
+                existing,
+            },
             |_, _, _| {
                 fs::remove_file(&public).unwrap();
                 fs::create_dir(&public).unwrap();

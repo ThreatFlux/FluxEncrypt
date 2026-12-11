@@ -163,7 +163,7 @@ fn write_fifo_payload(
     deadline: std::time::Instant,
     unlink_after_open: bool,
 ) -> std::io::Result<()> {
-    use std::io::{self, Write};
+    use std::io;
     use std::os::unix::fs::OpenOptionsExt;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -184,24 +184,7 @@ fn write_fifo_payload(
                 if unlink_after_open {
                     fs::remove_file(&fifo_path)?;
                 }
-                let mut remaining = payload.as_slice();
-                while !remaining.is_empty() {
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "FIFO write timed out",
-                        ));
-                    }
-                    match pipe.write(remaining) {
-                        Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                        Ok(count) => remaining = &remaining[count..],
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                return Ok(());
+                return write_pipe_payload(&mut pipe, &payload, deadline);
             }
             Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
                 thread::sleep(Duration::from_millis(10));
@@ -209,6 +192,36 @@ fn write_fifo_payload(
             Err(error) => return Err(error),
         }
     }
+}
+
+#[cfg(unix)]
+fn write_pipe_payload(
+    pipe: &mut fs::File,
+    payload: &[u8],
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut remaining = payload;
+    while !remaining.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FIFO write timed out",
+            ));
+        }
+        match pipe.write(remaining) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(count) => remaining = &remaining[count..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
