@@ -216,37 +216,43 @@ fn stage_public(path: &Path, bytes: &[u8], source: Option<&File>) -> io::Result<
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        // A new public file retains the ordinary 0666-and-umask creation mode.
-        // The empty probe applies the umask without making incomplete key data
-        // readable. A rotation retains the previous public file's mode.
-        if let Some(source) = source {
-            access::copy_unix_access(source, temporary.as_file())?;
-        } else {
-            let probe = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o666))
-                .tempfile_in(parent)?;
-            #[cfg(target_os = "linux")]
-            let copy_acl = access::linux_acl_supported(probe.as_file())?;
-            #[cfg(target_os = "macos")]
-            let copy_acl = true;
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let copy_acl = false;
-            if copy_acl {
-                access::copy_unix_access(probe.as_file(), temporary.as_file())?;
-            } else {
-                // Filesystems without POSIX ACL support and other Unix targets
-                // can preserve an ordinary first publication's creation mode.
-                // Rotations still require exact ACL preservation above.
-                temporary
-                    .as_file()
-                    .set_permissions(probe.as_file().metadata()?.permissions())?;
-            }
-        }
+        set_unix_public_access(parent, source, &temporary)?;
         temporary.as_file().sync_all()?;
     }
     Ok(temporary)
+}
+
+#[cfg(unix)]
+fn set_unix_public_access(
+    parent: &Path,
+    source: Option<&File>,
+    temporary: &NamedTempFile,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(source) = source {
+        return access::copy_unix_access(source, temporary.as_file());
+    }
+    // An empty ordinary file supplies 0666-and-umask creation permissions
+    // without exposing incomplete public key data before publication.
+    let probe = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)?;
+    #[cfg(target_os = "linux")]
+    let copy_acl = access::linux_acl_supported(probe.as_file())?;
+    #[cfg(target_os = "macos")]
+    let copy_acl = true;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let copy_acl = false;
+    if copy_acl {
+        access::copy_unix_access(probe.as_file(), temporary.as_file())
+    } else {
+        // ACL-disabled filesystems and other Unix targets can preserve an
+        // ordinary first publication's mode. Rotations stay fail-closed.
+        temporary
+            .as_file()
+            .set_permissions(probe.as_file().metadata()?.permissions())
+    }
 }
 
 pub(super) fn stage_private(path: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
