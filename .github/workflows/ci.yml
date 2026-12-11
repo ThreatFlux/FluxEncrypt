@@ -299,6 +299,13 @@ jobs:
         set -euo pipefail
         cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli macos_normalization_aliases_share_keygen_lock -- --nocapture 2>&1 | tee macos-lock-alias-test.log
         grep -Fq 'test commands::keygen::v2_publication::tests::macos_normalization_aliases_share_keygen_lock ... ok' macos-lock-alias-test.log
+    - name: Verify macOS public key ACL preservation
+      if: matrix.target == 'aarch64-apple-darwin'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli access_tests::macos_ -- --nocapture 2>&1 | tee macos-acl-test.log
+        grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_acl_survives_public_rotation_and_rollback ... ok' macos-acl-test.log
+        grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_rotation_rejects_newly_inherited_write_ace_before_publication ... ok' macos-acl-test.log
 
   benchmark:
     permissions:

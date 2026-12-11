@@ -117,10 +117,16 @@ fn required_lock_group(
     let other_access = parent_mode & 0o003 == 0o003;
     let asymmetric_access = group_access != other_access;
     let needs_parent_group = asymmetric_access || (group_access && can_assign_group);
-    // A setgid parent supplies the right GID even to a named-ACL writer who
-    // cannot chgrp. Otherwise an outside creator's primary GID can make a
-    // parent-authorized peer match the lock directory's denied group class.
-    if asymmetric_access && !can_assign_group && parent_mode & 0o2000 == 0 {
+    // A setgid parent supplies the right GID to a named-ACL writer in the
+    // group-only case. For other-only access, an outside creator's chmod can
+    // silently clear inherited setgid after umask masks the initial mode.
+    if other_access && !group_access && !can_assign_group {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "other-writable output directory needs membership in its group for keygen locks",
+        ));
+    }
+    if group_access && !other_access && !can_assign_group && parent_mode & 0o2000 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "shared output directory needs setgid or membership in its group for keygen locks",
@@ -345,10 +351,15 @@ mod tests {
     }
 
     #[test]
-    fn inherited_parent_gid_allows_named_acl_writer_but_asymmetry_requires_setgid() {
+    fn inherited_parent_gid_allows_named_acl_writer_but_other_only_access_needs_membership() {
         let parent_group = getegid();
         assert!(required_lock_group(0o2770, false, parent_group).is_ok());
-        assert!(required_lock_group(0o2713, false, parent_group).is_ok());
+        assert_eq!(
+            required_lock_group(0o2713, false, parent_group)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert!(
             required_lock_group(0o1777, false, parent_group)
                 .unwrap()

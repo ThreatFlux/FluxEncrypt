@@ -72,6 +72,21 @@ basename so later CLI processes lock the same file, including filesystem name
 aliases. Use a trusted output directory: publishers with directory write access
 can affect its lock namespace as well as the key files.
 
+If an output directory changes from private to shared, its existing Unix lock
+directory and lock files can still have private permissions. Before allowing
+the newly authorized publishers to generate keys, stop every keygen process
+using that output directory and confirm none still holds a lock. As a trusted
+operator, verify that `.fluxencrypt-keygen-locks-v2` is the expected directory
+under the intended output directory, then move that entire directory into a
+private backup outside the output directory. Keep all publishers stopped during
+the move: a process using the old lock files and one using newly created files
+would otherwise have different locks for the same basename. Run one keygen
+operation as an authorized publisher to create the new lock directory with the
+current parent permissions, and verify that each intended publisher can access
+it before resuming concurrent key generation. Retain the backup until the new
+lock namespace and key pair have been checked. Do not change a live lock file's
+permissions or remove an active lock directory.
+
 ## Envelope header
 
 An encrypted segment starts with:
