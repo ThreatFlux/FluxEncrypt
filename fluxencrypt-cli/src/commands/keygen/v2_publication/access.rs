@@ -5,32 +5,46 @@ use std::fs::File;
 use std::io;
 
 #[cfg(target_os = "linux")]
+const LINUX_ACCESS_ACL: &str = "system.posix_acl_access";
+
+#[cfg(target_os = "linux")]
+fn linux_acl_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
+    use rustix::fs;
+    use rustix::io::Errno;
+
+    const MAX_ACL_BYTES: usize = 64 * 1024;
+    let size = match fs::fgetxattr_query(file, LINUX_ACCESS_ACL) {
+        Ok(size) if size <= MAX_ACL_BYTES && size > 0 => size,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid public key ACL",
+            ));
+        }
+        Err(Errno::NODATA) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = vec![0u8; size];
+    let written = fs::fgetxattr(file, LINUX_ACCESS_ACL, &mut bytes)?;
+    bytes.truncate(written);
+    Ok(Some(bytes))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn same_unix_access_metadata(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    (left.uid(), left.gid(), left.mode() & 0o7777)
+        == (right.uid(), right.gid(), right.mode() & 0o7777)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
     use rustix::fs::{self, Gid, Uid, XattrFlags};
-    use rustix::io::Errno;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    const ACCESS_ACL: &str = "system.posix_acl_access";
-    const MAX_ACL_BYTES: usize = 64 * 1024;
-
-    fn acl(file: &File) -> io::Result<Option<Vec<u8>>> {
-        let size = match fs::fgetxattr_query(file, ACCESS_ACL) {
-            Ok(size) if size <= MAX_ACL_BYTES && size > 0 => size,
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid public key ACL",
-                ));
-            }
-            Err(Errno::NODATA) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let bytes = fs::fgetxattr(file, ACCESS_ACL, vec![0u8; size])?;
-        Ok(Some(bytes))
-    }
-
     let original = source.metadata()?;
-    let original_acl = acl(source)?;
+    let original_acl = linux_acl_bytes(source)?;
     let staged = destination.metadata()?;
     let owner = (original.uid() != staged.uid()).then(|| Uid::from_raw(original.uid()));
     let group = (original.gid() != staged.gid()).then(|| Gid::from_raw(original.gid()));
@@ -42,27 +56,18 @@ pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<
     // before applying the source policy so its named entries cannot survive a
     // mode-only copy. Reapply the source ACL before chmod; the source mode's
     // group bits are the ACL mask, not the owning group's effective access.
-    if acl(destination)?.is_some() {
-        fs::fremovexattr(destination, ACCESS_ACL)?;
+    if linux_acl_bytes(destination)?.is_some() {
+        fs::fremovexattr(destination, LINUX_ACCESS_ACL)?;
     }
     if let Some(bytes) = original_acl.as_ref() {
-        fs::fsetxattr(destination, ACCESS_ACL, bytes, XattrFlags::empty())?;
+        fs::fsetxattr(destination, LINUX_ACCESS_ACL, bytes, XattrFlags::empty())?;
     }
     destination.set_permissions(original.permissions())?;
 
-    let final_metadata = destination.metadata()?;
-    if (
-        final_metadata.uid(),
-        final_metadata.gid(),
-        final_metadata.mode() & 0o7777,
-    ) != (original.uid(), original.gid(), original.mode() & 0o7777)
-        || acl(destination)? != original_acl
-        || {
-            let current = source.metadata()?;
-            (current.uid(), current.gid(), current.mode() & 0o7777)
-                != (original.uid(), original.gid(), original.mode() & 0o7777)
-        }
-        || acl(source)? != original_acl
+    if !same_unix_access_metadata(&destination.metadata()?, &original)
+        || linux_acl_bytes(destination)? != original_acl
+        || !same_unix_access_metadata(&source.metadata()?, &original)
+        || linux_acl_bytes(source)? != original_acl
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -75,9 +80,8 @@ pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<
 #[cfg(target_os = "macos")]
 pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<()> {
     use rustix::fs::{self, CopyfileFlags};
-    use std::os::unix::fs::MetadataExt;
-
     let original = source.metadata()?;
+    let original_acl = macos_acl_bytes(source)?;
     let state = fs::copyfile_state_alloc()?;
     // SAFETY: `state` was allocated by copyfile_state_alloc and is freed once
     // after fcopyfile returns. SECURITY copies stat ownership/mode and ACL,
@@ -87,16 +91,88 @@ pub(super) fn copy_unix_access(source: &File, destination: &File) -> io::Result<
     copied?;
     freed?;
 
-    let staged = destination.metadata()?;
-    if (staged.uid(), staged.gid(), staged.mode() & 0o7777)
-        != (original.uid(), original.gid(), original.mode() & 0o7777)
+    // fcopyfile combines the source's explicit ACEs with ACEs inherited by
+    // the destination tempfile. Reject any change in effective access before
+    // publishing either the staged file or the rollback backup.
+    if !same_unix_access_metadata(&destination.metadata()?, &original)
+        || macos_acl_bytes(destination)? != original_acl
+        || !same_unix_access_metadata(&source.metadata()?, &original)
+        || macos_acl_bytes(source)? != original_acl
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "public key ownership or mode changed during staging",
+            "public key access policy changed during staging",
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_acl_bytes(file: &File) -> io::Result<Option<Vec<u8>>> {
+    use std::os::fd::AsRawFd;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    const MAX_ACL_BYTES: usize = 64 * 1024;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_size(acl: *mut libc::c_void) -> libc::ssize_t;
+        fn acl_copy_ext(
+            buffer: *mut libc::c_void,
+            acl: *mut libc::c_void,
+            size: libc::ssize_t,
+        ) -> libc::ssize_t;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    struct Acl(*mut libc::c_void);
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: acl_get_fd_np allocated this non-null ACL; this is its
+            // sole owner and acl_free is called exactly once on every path.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    // SAFETY: the file handle remains open for this call, and the documented
+    // ACL type requests the file's extended access ACL.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ENOATTR)
+        ) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let acl = Acl(acl);
+    // SAFETY: `acl` remains live through both serialization calls.
+    let size = unsafe { acl_size(acl.0) };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize > MAX_ACL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "public key ACL too large",
+        ));
+    }
+    let mut bytes = vec![0u8; size as usize];
+    // SAFETY: bytes has exactly `size` writable bytes, and `acl` is live.
+    let written = unsafe { acl_copy_ext(bytes.as_mut_ptr().cast(), acl.0, size) };
+    if written < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if written != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete public key ACL",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
