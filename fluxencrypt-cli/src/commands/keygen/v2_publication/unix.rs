@@ -296,6 +296,7 @@ fn repair_or_wait<Fd: AsFd>(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
     #[test]
     fn asymmetric_parent_does_not_grant_its_group_write_access() {
@@ -344,6 +345,45 @@ mod tests {
             0o700
         );
         assert!(lock_dir.join("recipient.pub").is_file());
+    }
+
+    #[test]
+    fn new_lock_objects_recover_from_umask_0777() {
+        let output = tempfile::tempdir().unwrap();
+        let public = output.path().join("recipient.pub");
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask 0777; exec \"$0\" --exact \"$1\" --nocapture")
+            .arg(std::env::current_exe().unwrap())
+            .arg("commands::keygen::v2_publication::unix::tests::lock_under_inherited_umask")
+            .env("FLUXENCRYPT_KEYGEN_UMASK_PUBLIC", &public)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let lock_dir = output.path().join(LOCK_DIRECTORY);
+        assert_eq!(
+            std::fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(lock_dir.join("recipient.pub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn lock_under_inherited_umask() {
+        if let Some(public) = std::env::var_os("FLUXENCRYPT_KEYGEN_UMASK_PUBLIC") {
+            drop(lock_keygen_basename(Path::new(&public)).unwrap());
+        }
     }
 
     #[test]
