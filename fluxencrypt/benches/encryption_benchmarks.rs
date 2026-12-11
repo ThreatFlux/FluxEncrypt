@@ -1,16 +1,23 @@
 //! Comprehensive benchmark suite for FluxEncrypt encryption operations.
 #![allow(clippy::result_large_err)]
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use fluxencrypt::encryption::aes_gcm::{AesGcmCipher, AesKey};
 use fluxencrypt::keys::KeyPair;
-use fluxencrypt::stream::FileStreamCipher;
+use fluxencrypt::stream::{FileStreamCipher, StreamCipher};
+use fluxencrypt::v2::{RecipientKeyPair, RecipientSuite, V2Cipher};
 use fluxencrypt::{
     Config, Cryptum, HybridCipher,
     config::{CipherSuite, RsaKeySize},
 };
 use std::fs;
 use std::hint::black_box;
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn bench_key_generation(c: &mut Criterion) {
@@ -550,6 +557,240 @@ fn bench_edge_cases(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare the complete legacy and v2 stream paths at the same plaintext size.
+/// The legacy path wraps a fresh AES key for each chunk; v2 wraps once per file.
+fn bench_stream_profiles(c: &mut Criterion) {
+    let plaintext = vec![0x5au8; 1024 * 1024];
+    let rsa = KeyPair::generate(4096).expect("legacy RSA-4096 key");
+    let v2_key = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768)
+        .expect("default v2 recipient key");
+    let legacy = StreamCipher::default();
+    let v2 = V2Cipher::default();
+
+    let mut legacy_ciphertext = Vec::new();
+    legacy
+        .encrypt_stream(
+            rsa.public_key(),
+            Cursor::new(&plaintext),
+            &mut legacy_ciphertext,
+            None,
+        )
+        .expect("pre-encrypt legacy stream");
+    let mut v2_ciphertext = Vec::new();
+    v2.encrypt_stream(
+        &[v2_key.public_key().clone()],
+        Cursor::new(&plaintext),
+        &mut v2_ciphertext,
+    )
+    .expect("pre-encrypt v2 stream");
+
+    let mut group = c.benchmark_group("stream_1mib_v1_vs_v2");
+    group.throughput(Throughput::Bytes(plaintext.len() as u64));
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(8));
+    bench_stream_encryptions(&mut group, &legacy, &v2, &rsa, &v2_key, &plaintext);
+    bench_stream_decryptions(
+        &mut group,
+        &legacy,
+        &v2,
+        &rsa,
+        &v2_key,
+        &legacy_ciphertext,
+        &v2_ciphertext,
+    );
+    group.finish();
+}
+
+fn bench_stream_encryptions(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    legacy: &StreamCipher,
+    v2: &V2Cipher,
+    rsa: &KeyPair,
+    v2_key: &RecipientKeyPair,
+    plaintext: &[u8],
+) {
+    group.bench_function("rsa4096_v1_encrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = legacy
+                .encrypt_stream(
+                    rsa.public_key(),
+                    Cursor::new(black_box(&plaintext)),
+                    &mut output,
+                    None,
+                )
+                .expect("legacy encryption");
+            black_box((count, output));
+        });
+    });
+    group.bench_function("hybrid_p256_mlkem768_v2_encrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = v2
+                .encrypt_stream(
+                    &[v2_key.public_key().clone()],
+                    Cursor::new(black_box(&plaintext)),
+                    &mut output,
+                )
+                .expect("v2 encryption");
+            black_box((count, output));
+        });
+    });
+}
+
+fn bench_stream_decryptions(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    legacy: &StreamCipher,
+    v2: &V2Cipher,
+    rsa: &KeyPair,
+    v2_key: &RecipientKeyPair,
+    legacy_ciphertext: &[u8],
+    v2_ciphertext: &[u8],
+) {
+    group.bench_function("rsa4096_v1_decrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = legacy
+                .decrypt_stream(
+                    rsa.private_key(),
+                    Cursor::new(black_box(&legacy_ciphertext)),
+                    &mut output,
+                    None,
+                )
+                .expect("legacy decryption");
+            black_box((count, output));
+        });
+    });
+    group.bench_function("hybrid_p256_mlkem768_v2_decrypt", |b| {
+        b.iter(|| {
+            let mut output = Vec::new();
+            let count = v2
+                .decrypt_stream(
+                    v2_key.private_key(),
+                    Cursor::new(black_box(&v2_ciphertext)),
+                    &mut output,
+                )
+                .expect("v2 decryption");
+            black_box((count, output));
+        });
+    });
+}
+
+/// Include file open, staged publication, and filesystem writes for both paths.
+fn bench_file_profiles(c: &mut Criterion) {
+    let dir = tempdir().expect("file benchmark directory");
+    let input = dir.path().join("file_profile_input.bin");
+    fs::write(&input, vec![0x5a; 1024 * 1024]).expect("file benchmark input");
+
+    let rsa = KeyPair::generate(4096).expect("legacy RSA-4096 key");
+    let v2_key = RecipientKeyPair::generate(RecipientSuite::HybridP256MlKem768)
+        .expect("default v2 recipient key");
+    let recipients = [v2_key.public_key().clone()];
+    let legacy = FileStreamCipher::new(Config::default());
+    let v2 = V2Cipher::default();
+    let rsa_ciphertext = dir.path().join("rsa_file_profile.enc");
+    let v2_ciphertext = dir.path().join("v2_file_profile.enc");
+    legacy
+        .encrypt_file(&input, &rsa_ciphertext, rsa.public_key(), None)
+        .expect("pre-encrypt legacy file");
+    v2.encrypt_file(&recipients, &input, &v2_ciphertext)
+        .expect("pre-encrypt v2 file");
+
+    let mut group = c.benchmark_group("file_1mib_v1_vs_v2");
+    group.throughput(Throughput::Bytes(1024 * 1024));
+    group.sample_size(10);
+    group.measurement_time(Duration::from_secs(8));
+    bench_legacy_file_encrypt(&mut group, &legacy, &rsa, &input, dir.path());
+    bench_v2_file_encrypt(&mut group, &v2, &recipients, &input, dir.path());
+    bench_legacy_file_decrypt(&mut group, &legacy, &rsa, &rsa_ciphertext, dir.path());
+    bench_v2_file_decrypt(&mut group, &v2, &v2_key, &v2_ciphertext, dir.path());
+    group.finish();
+}
+
+fn remove_benchmark_output(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("remove previous benchmark output {}: {err}", path.display()),
+    }
+}
+
+fn bench_legacy_file_encrypt(
+    group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>,
+    legacy: &FileStreamCipher,
+    rsa: &KeyPair,
+    input: &Path,
+    dir: &Path,
+) {
+    let output = dir.join("rsa_file_encrypt_bench.enc");
+    group.bench_function("rsa4096_v1_encrypt", |b| {
+        b.iter(|| {
+            remove_benchmark_output(&output);
+            let count = legacy
+                .encrypt_file(input, output.as_path(), rsa.public_key(), None)
+                .expect("legacy file encryption");
+            black_box(count);
+        });
+    });
+}
+
+fn bench_v2_file_encrypt(
+    group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>,
+    v2: &V2Cipher,
+    recipients: &[fluxencrypt::v2::RecipientPublicKey],
+    input: &Path,
+    dir: &Path,
+) {
+    let output = dir.join("v2_file_encrypt_bench.enc");
+    group.bench_function("hybrid_p256_mlkem768_v2_encrypt", |b| {
+        b.iter(|| {
+            remove_benchmark_output(&output);
+            let count = v2
+                .encrypt_file(recipients, input, output.as_path())
+                .expect("v2 file encryption");
+            black_box(count);
+        });
+    });
+}
+
+fn bench_legacy_file_decrypt(
+    group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>,
+    legacy: &FileStreamCipher,
+    rsa: &KeyPair,
+    ciphertext: &Path,
+    dir: &Path,
+) {
+    let output = dir.join("rsa_file_decrypt_bench.bin");
+    group.bench_function("rsa4096_v1_decrypt", |b| {
+        b.iter(|| {
+            remove_benchmark_output(&output);
+            let count = legacy
+                .decrypt_file(ciphertext, output.as_path(), rsa.private_key(), None)
+                .expect("legacy file decryption");
+            black_box(count);
+        });
+    });
+}
+
+fn bench_v2_file_decrypt(
+    group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>,
+    v2: &V2Cipher,
+    v2_key: &RecipientKeyPair,
+    ciphertext: &Path,
+    dir: &Path,
+) {
+    let output = dir.join("v2_file_decrypt_bench.bin");
+    group.bench_function("hybrid_p256_mlkem768_v2_decrypt", |b| {
+        b.iter(|| {
+            remove_benchmark_output(&output);
+            let count = v2
+                .decrypt_file(v2_key.private_key(), ciphertext, output.as_path())
+                .expect("v2 file decryption");
+            black_box(count);
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_key_generation,
@@ -564,6 +805,8 @@ criterion_group!(
     bench_concurrent_operations,
     bench_memory_patterns,
     bench_configuration_overhead,
-    bench_edge_cases
+    bench_edge_cases,
+    bench_stream_profiles,
+    bench_file_profiles
 );
 criterion_main!(benches);

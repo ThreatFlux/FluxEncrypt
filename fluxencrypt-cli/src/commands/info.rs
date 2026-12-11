@@ -5,8 +5,9 @@ use clap::Args;
 use colored::*;
 use fluxencrypt::keys::parsing::{KeyFormat, KeyParser};
 use std::fs;
-use std::path::Path;
+use std::io::{Cursor, Read};
 use std::time::UNIX_EPOCH;
+use zeroize::Zeroizing;
 
 #[derive(Args)]
 pub struct InfoCommand {
@@ -26,7 +27,32 @@ pub struct InfoCommand {
 pub fn execute(cmd: InfoCommand) -> CommandResult {
     println!("{} Analyzing file information...", "ℹ️".blue().bold());
 
-    let (metadata, file_data) = read_and_validate_info_file(&cmd)?;
+    // A v2 file can be arbitrarily large; its bounded header is sufficient
+    // for informational inspection. Authentication requires `verify --key`.
+    let mut file = fs::File::open(&cmd.file)?;
+    let metadata = file.metadata()?;
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        let count = file.read(&mut prefix[prefix_len..])?;
+        if count == 0 {
+            break;
+        }
+        prefix_len += count;
+    }
+    let mut reader = Cursor::new(&prefix[..prefix_len]).chain(file);
+    if prefix_len == 4 && &prefix == fluxencrypt::v2::ENVELOPE_MAGIC {
+        display_basic_file_info(&cmd, &metadata);
+        if cmd.verbose {
+            display_detailed_file_info(&metadata);
+        }
+        let header = fluxencrypt::V2Header::inspect_reader(&mut reader)?;
+        println!("V2 envelope header (unauthenticated): {header:?}");
+        return Ok(());
+    }
+
+    let mut file_data = Zeroizing::new(Vec::new());
+    reader.read_to_end(&mut file_data)?;
 
     display_basic_file_info(&cmd, &metadata);
 
@@ -41,18 +67,6 @@ pub fn execute(cmd: InfoCommand) -> CommandResult {
 
     determine_file_type(&file_data, &cmd)?;
     Ok(())
-}
-
-fn read_and_validate_info_file(cmd: &InfoCommand) -> anyhow::Result<(fs::Metadata, Vec<u8>)> {
-    if !Path::new(&cmd.file).exists() {
-        return Err(anyhow::anyhow!("File '{}' does not exist", cmd.file));
-    }
-
-    let metadata = fs::metadata(&cmd.file)?;
-    let file_data =
-        fs::read(&cmd.file).map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
-
-    Ok((metadata, file_data))
 }
 
 fn display_basic_file_info(cmd: &InfoCommand, metadata: &fs::Metadata) {
@@ -103,6 +117,34 @@ fn display_permissions(metadata: &fs::Metadata) {
 }
 
 fn determine_file_type(data: &[u8], cmd: &InfoCommand) -> CommandResult {
+    if data.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
+        let header = fluxencrypt::V2Header::inspect(data)?;
+        println!("V2 envelope header (unauthenticated): {header:?}");
+        return Ok(());
+    }
+    if data.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
+        if let Ok(key) = fluxencrypt::RecipientPublicKey::from_bytes(data) {
+            println!("V2 public recipient key: {}", key.suite().name());
+            if cmd.show_raw {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                println!("{}", STANDARD.encode(data));
+            }
+            return Ok(());
+        }
+        let key = fluxencrypt::RecipientPrivateKey::from_bytes(data)?;
+        println!("V2 private recipient key: {}", key.suite().name());
+        println!("Private key material is never displayed");
+        return Ok(());
+    }
+    if let Ok(encoded) = std::str::from_utf8(data) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        if let Ok(decoded) = STANDARD.decode(encoded.trim()) {
+            let decoded = Zeroizing::new(decoded);
+            if decoded.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
+                return determine_file_type(&decoded, cmd);
+            }
+        }
+    }
     let parser = KeyParser::new();
 
     // Try to detect as a key file first

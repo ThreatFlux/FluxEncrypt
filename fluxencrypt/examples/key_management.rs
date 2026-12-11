@@ -1,39 +1,19 @@
-//! Key management example showing key generation, storage, and loading.
+//! Generate, export, and validate versioned v2 recipient key bundles.
+//!
+//! Private bundle bytes are unencrypted secrets. This example keeps them in a
+//! zeroizing buffer; production storage needs restricted permissions or a
+//! secret manager.
 
-use fluxencrypt::keys::{
-    KeyPair,
-    storage::{KeyStorage, StorageOptions},
-};
-use tempfile::tempdir;
+use fluxencrypt::{RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, RecipientSuite};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::init();
+    let pair = RecipientKeyPair::generate(RecipientSuite::default())?;
+    let public_bundle = pair.public_key().to_bytes();
+    let private_bundle = pair.private_key().to_bytes_zeroizing();
 
-    println!("FluxEncrypt Key Management Example");
-    println!("==================================");
-
-    let temp_dir = tempdir()?;
-    let base_path = temp_dir.path();
-
-    // Generate and save key pair (using 4096-bit for production security)
-    let keypair = KeyPair::generate(4096)?;
-    let storage = KeyStorage::new();
-
-    let public_path = base_path.join("example_key.pub");
-    let private_path = base_path.join("example_key.pem");
-
-    let options = StorageOptions {
-        overwrite: true,
-        ..Default::default()
-    };
-
-    storage.save_keypair(&keypair, &public_path, &private_path, &options)?;
-    println!("✓ Key pair saved successfully");
-
-    // Load keys back
-    let _loaded_public = storage.load_public_key(&public_path)?;
-    let _loaded_private = storage.load_private_key(&private_path, None)?;
-    println!("✓ Keys loaded successfully");
-
+    let public = RecipientPublicKey::from_bytes(&public_bundle)?;
+    let private = RecipientPrivateKey::from_bytes(&private_bundle)?;
+    assert_eq!(public.key_id(), private.public_key().key_id());
+    println!("Validated matching v2 key bundles.");
     Ok(())
 }

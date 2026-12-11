@@ -11,6 +11,7 @@ pub mod encrypt;
 pub mod info;
 pub mod keygen;
 pub mod stream;
+pub mod v2;
 pub mod verify;
 
 /// Common result type for all commands

@@ -22,7 +22,7 @@ The Dockerfiles use Rust 1.99.1. `Dockerfile` and `docker/Dockerfile` now build 
 
 ## RSA private-operation remediation
 
-The RustCrypto timing advisory was a true positive for the previous private RSA-OAEP decrypt call. That private operation now uses maintained AWS-LC with the same SHA-512/MGF1 parameters. The raw RustCrypto key types remain for API/key-format compatibility, so their upstream package advisory is still present; callers invoking the public raw accessor's private operations themselves remain exposed. The audit/deny exception is narrowed and guarded against the former private call path. See [the exact call path, backend change and consumer boundary](security/rsa-advisory.md).
+The RustCrypto timing advisory was a true positive for the previous private RSA-OAEP decrypt call. That private operation now uses maintained AWS-LC with the same SHA-512/MGF1 parameters. The current workspace uses `rsa 0.10.0`, which RustSec lists as patched, and its audit/deny gates have no Marvin exception. The separate compatibility harness intentionally retains the published `fluxencrypt 0.5.0` dependency and its vulnerable `rsa 0.9.10` for a symmetric ciphertext regression test; it is not a production dependency. The source guard still rejects a return to the earlier private RSA call path. See [the exact call path, backend change and consumer boundary](security/rsa-advisory.md).
 
 Every other advisory and existing license/source policy must still pass. Container scans include all severities and no new blanket vulnerability filter. Geiger inventory retains its native JSON metrics and stderr diagnostics, and tooling failures still propagate. Inventory limitations do not establish an absence of unsafe code.
 

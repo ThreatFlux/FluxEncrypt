@@ -4,7 +4,7 @@ use crate::commands::CommandResult;
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{Cryptum, cryptum};
+use fluxencrypt::{Cryptum, RecipientPublicKey, V2Cipher, cryptum};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{self, Read};
@@ -33,6 +33,10 @@ pub struct EncryptCommand {
     #[arg(short, long)]
     key: Option<String>,
 
+    /// Additional v2 public recipient key; may be repeated
+    #[arg(long = "recipient")]
+    recipients: Vec<String>,
+
     /// Data to encrypt directly (alternative to input file or stdin)
     #[arg(short, long)]
     data: Option<String>,
@@ -49,7 +53,22 @@ pub struct EncryptCommand {
 pub fn execute(cmd: EncryptCommand) -> CommandResult {
     validate_arguments(&cmd)?;
 
-    let public_key = load_public_key(cmd.key.as_deref())?;
+    let key_input = crate::commands::v2::selected_public_key(cmd.key.as_deref())?;
+    let public_key = match key_input {
+        Some(crate::commands::v2::PublicKeyInput::V2(primary)) => {
+            return execute_v2(cmd, primary);
+        }
+        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => {
+            crate::utils::parse_public_key_data(&bytes)
+                .map_err(|error| anyhow::anyhow!("Failed to load public key: {error}"))?
+        }
+        None => load_public_key(cmd.key.as_deref())?,
+    };
+    if !cmd.recipients.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Additional recipients require a v2 primary public key"
+        ));
+    }
     let cryptum = create_cryptum_instance()?;
 
     match determine_input_source(&cmd) {
@@ -69,6 +88,89 @@ pub fn execute(cmd: EncryptCommand) -> CommandResult {
     }
 
     Ok(())
+}
+
+fn execute_v2(cmd: EncryptCommand, primary: RecipientPublicKey) -> CommandResult {
+    let recipients = v2_recipients(primary, &cmd.recipients)?;
+    let cipher = V2Cipher::default();
+    match determine_input_source(&cmd) {
+        InputSource::File(input) => {
+            let output = require_output_file(cmd.output)?;
+            crate::commands::v2::encrypt_file(&cipher, &recipients, &input, &output)?;
+            println!("Encrypted {input} to {output} with v2 authenticated file format");
+        }
+        InputSource::DirectData(data) => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            data.as_bytes(),
+            cmd.output,
+            cmd.raw,
+            "v2 data",
+        )?,
+        InputSource::EnvFile(path) => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            &read_v2_blob_input(fs::File::open(path)?, false)?,
+            cmd.output,
+            cmd.raw,
+            "v2 environment file",
+        )?,
+        InputSource::Stdin => encrypt_v2_blob(
+            &cipher,
+            &recipients,
+            &read_v2_blob_input(io::stdin().lock(), true)?,
+            cmd.output,
+            cmd.raw,
+            "v2 stdin data",
+        )?,
+    }
+    Ok(())
+}
+
+fn encrypt_v2_blob(
+    cipher: &V2Cipher,
+    recipients: &[RecipientPublicKey],
+    plaintext: &[u8],
+    output: Option<String>,
+    raw: bool,
+    label: &str,
+) -> CommandResult {
+    let ciphertext = cipher.encrypt_blob(recipients, plaintext)?;
+    if let Some(output) = output {
+        write_encrypted_to_file(&ciphertext, &output, raw)?;
+        print_file_success_message(&output, raw, label);
+    } else {
+        print_encoded_to_stdout(&ciphertext);
+    }
+    Ok(())
+}
+
+fn v2_recipients(
+    primary: RecipientPublicKey,
+    paths: &[String],
+) -> anyhow::Result<Vec<RecipientPublicKey>> {
+    let mut recipients = vec![primary];
+    for path in paths {
+        let key = crate::commands::v2::public_key(Some(path))?
+            .ok_or_else(|| anyhow::anyhow!("Recipient key is not a v2 public bundle: {path}"))?;
+        recipients.push(key);
+    }
+    Ok(recipients)
+}
+
+fn read_v2_blob_input(reader: impl Read, require_nonempty: bool) -> anyhow::Result<Vec<u8>> {
+    let limit = fluxencrypt::v2::MAX_BLOB_BYTES;
+    let mut plaintext = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut plaintext)?;
+    if plaintext.len() > limit {
+        anyhow::bail!("V2 blob plaintext exceeds {limit} bytes");
+    }
+    if require_nonempty && plaintext.is_empty() {
+        anyhow::bail!("No input data provided");
+    }
+    Ok(plaintext)
 }
 
 fn encrypt_file(

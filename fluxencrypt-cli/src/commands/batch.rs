@@ -7,12 +7,14 @@ type ProgressCallback = Box<dyn Fn(u64, u64) + Send + Sync>;
 use clap::Args;
 use colored::*;
 use fluxencrypt::{
+    RecipientPrivateKey, RecipientPublicKey, V2Cipher,
     config::Config,
     keys::parsing::KeyParser,
     stream::batch::{BatchConfig, BatchProcessor},
 };
 use glob::glob;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -30,6 +32,10 @@ pub struct BatchEncryptCommand {
     /// Public key file path
     #[arg(short, long)]
     key: String,
+
+    /// Additional v2 public recipient key; may be repeated
+    #[arg(long = "recipient")]
+    recipients: Vec<String>,
 
     /// File pattern to match (e.g., "*.txt", "*.json")
     #[arg(short, long)]
@@ -96,11 +102,23 @@ pub struct BatchDecryptCommand {
 }
 
 pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
+    let key_data = match crate::commands::v2::selected_public_key(Some(&cmd.key))? {
+        Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
+            return execute_v2_encrypt(cmd, key);
+        }
+        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => bytes,
+        None => return Err(anyhow::anyhow!("Public key is required")),
+    };
+    if !cmd.recipients.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Additional recipients require a v2 primary public key"
+        ));
+    }
     println!("{} Starting batch encryption...", "⚡".yellow().bold());
     let start_time = Instant::now();
 
     // Load key and find files
-    let public_key = load_public_key(&cmd.key)
+    let public_key = load_public_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))?;
     let input_files = prepare_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
 
@@ -126,65 +144,315 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
 }
 
 pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
+    let key_data = match crate::commands::v2::selected_private_key(Some(&cmd.key))? {
+        Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
+            return execute_v2_decrypt(cmd, key);
+        }
+        Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => bytes,
+        None => return Err(anyhow::anyhow!("Private key is required")),
+    };
     println!("{} Starting batch decryption...", "⚡".yellow().bold());
     let start_time = Instant::now();
 
     // Load key and find files
-    let private_key = load_private_key(&cmd.key)
+    let private_key = load_private_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
     let input_files =
         prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let mut eligible_files = Vec::with_capacity(input_files.len());
+    let mut rejected_files = Vec::new();
+    for path in input_files {
+        match crate::commands::v2::reject_v2_file(&path) {
+            Ok(()) => eligible_files.push(path),
+            Err(error) if cmd.continue_on_error => {
+                rejected_files.push((path, error.to_string()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 
     // Create processor and configuration
     let (processor, batch_config) = create_decrypt_batch_processor_and_config(&cmd);
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
-        setup_progress_bar(&input_files, "Decrypting files".to_string())?;
+        setup_progress_bar(&eligible_files, "Decrypting files".to_string())?;
 
     // Process files
-    let result = processor.decrypt_files(
-        &input_files,
+    let mut result = processor.decrypt_files(
+        &eligible_files,
         cmd.output_dir.as_str().into(),
         &private_key,
         &batch_config,
         Some(progress_callback),
     )?;
+    result.failed_files.extend(rejected_files);
 
     main_pb.finish_with_message("Decryption completed");
     display_batch_results("Decryption", &result, start_time.elapsed());
     Ok(())
 }
 
-fn load_public_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
-    let key_data = fs::read(key_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
+fn execute_v2_encrypt(cmd: BatchEncryptCommand, key: RecipientPublicKey) -> CommandResult {
+    let start = Instant::now();
+    let mut recipients = vec![key];
+    for path in &cmd.recipients {
+        let recipient = crate::commands::v2::public_key(Some(path))?
+            .ok_or_else(|| anyhow::anyhow!("Expected a v2 public recipient key: {path}"))?;
+        recipients.push(recipient);
+    }
+    let files = prepare_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let paths = v2_paths(
+        &files,
+        &cmd.input_dir,
+        &cmd.output_dir,
+        cmd.output_pattern.as_deref(),
+        cmd.flatten,
+        true,
+    )?;
+    let results = v2_process(
+        &paths,
+        cmd.max_parallel,
+        cmd.continue_on_error,
+        |input, output| Ok(V2Cipher::default().encrypt_file(&recipients, input, output)?),
+    )?;
+    finish_v2_batch("Encryption", results, start.elapsed())
+}
 
+fn execute_v2_decrypt(cmd: BatchDecryptCommand, key: RecipientPrivateKey) -> CommandResult {
+    let start = Instant::now();
+    let files = prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let paths = v2_paths(
+        &files,
+        &cmd.input_dir,
+        &cmd.output_dir,
+        cmd.output_pattern.as_deref(),
+        cmd.flatten,
+        false,
+    )?;
+    let results = v2_process(
+        &paths,
+        cmd.max_parallel,
+        cmd.continue_on_error,
+        |input, output| Ok(V2Cipher::default().decrypt_file(&key, input, output)?),
+    )?;
+    finish_v2_batch("Decryption", results, start.elapsed())
+}
+
+type V2FileResult = (PathBuf, anyhow::Result<u64>);
+
+fn v2_process<F>(
+    paths: &[(PathBuf, PathBuf)],
+    max_parallel: Option<usize>,
+    continue_on_error: bool,
+    run: F,
+) -> anyhow::Result<Vec<V2FileResult>>
+where
+    F: Fn(&Path, &Path) -> anyhow::Result<u64> + Sync + Send,
+{
+    if max_parallel == Some(0) {
+        return Err(anyhow::anyhow!("--max-parallel must be greater than zero"));
+    }
+    #[cfg(feature = "parallel")]
+    if continue_on_error && paths.len() > 1 {
+        use rayon::prelude::*;
+        let process = || {
+            paths
+                .par_iter()
+                .map(|(input, output)| v2_run_one(input, output, &run))
+                .collect::<Vec<_>>()
+        };
+        return Ok(if let Some(limit) = max_parallel {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(limit)
+                .build()?
+                .install(process)
+        } else {
+            process()
+        });
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = max_parallel;
+    let mut results = Vec::with_capacity(paths.len());
+    for (input, output) in paths {
+        let (input, result) = v2_run_one(input, output, &run);
+        if !continue_on_error {
+            result
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{}: {error}", input.display()))?;
+        }
+        results.push((input, result));
+    }
+    Ok(results)
+}
+
+fn v2_run_one<F>(input: &Path, output: &Path, run: &F) -> V2FileResult
+where
+    F: Fn(&Path, &Path) -> anyhow::Result<u64>,
+{
+    let result = (|| {
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        run(input, output)
+    })();
+    (input.to_path_buf(), result)
+}
+
+fn finish_v2_batch(
+    operation: &str,
+    results: Vec<V2FileResult>,
+    elapsed: std::time::Duration,
+) -> CommandResult {
+    let mut total_bytes = 0;
+    let mut processed_count = 0;
+    let mut failed_files = Vec::new();
+    for (input, result) in results {
+        match result {
+            Ok(bytes) => {
+                processed_count += 1;
+                total_bytes += bytes;
+            }
+            Err(error) => failed_files.push((input, error.to_string())),
+        }
+    }
+    let failure_count = failed_files.len();
+    let summary = fluxencrypt::stream::batch::BatchResult {
+        processed_count,
+        total_bytes,
+        failed_files,
+        duration: elapsed,
+    };
+    display_batch_results(operation, &summary, elapsed);
+    if failure_count > 0 {
+        return Err(anyhow::anyhow!("{failure_count} v2 batch files failed"));
+    }
+    Ok(())
+}
+
+fn v2_input_root(input_dir: &str) -> PathBuf {
+    let path = Path::new(input_dir);
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    if path.is_file() {
+        return path.parent().unwrap_or(Path::new("")).to_path_buf();
+    }
+
+    // A glob's static directory prefix is the root for preserved paths.
+    // For example, "documents/**/*.txt" preserves everything below "documents".
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if name.contains(['*', '?', '[']) {
+            break;
+        }
+        root.push(component.as_os_str());
+    }
+    root
+}
+
+fn v2_relative_parent(input: &Path, root: &Path, flatten: bool) -> anyhow::Result<PathBuf> {
+    if flatten {
+        return Ok(PathBuf::new());
+    }
+    // glob may omit the leading "./" from matches even when the pattern has it.
+    let input = input.strip_prefix(".").unwrap_or(input);
+    let root = root.strip_prefix(".").unwrap_or(root);
+    let relative = if root.as_os_str().is_empty() {
+        input
+    } else {
+        input.strip_prefix(root).map_err(|_| {
+            anyhow::anyhow!(
+                "Input path {} is outside batch root {}",
+                input.display(),
+                root.display()
+            )
+        })?
+    };
+    let mut parent = PathBuf::new();
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        match component {
+            std::path::Component::Normal(part) => parent.push(part),
+            std::path::Component::CurDir => {}
+            _ => return Err(anyhow::anyhow!("Input path has an unsafe parent component")),
+        }
+    }
+    Ok(parent)
+}
+
+fn v2_paths(
+    files: &[PathBuf],
+    input_dir: &str,
+    output_dir: &str,
+    pattern: Option<&str>,
+    flatten: bool,
+    encrypt: bool,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let input_root = v2_input_root(input_dir);
+    let output_root = Path::new(output_dir);
+    let mut used = HashSet::new();
+    let input_paths: HashSet<&PathBuf> = files.iter().collect();
+    let mut paths = Vec::with_capacity(files.len());
+    for input in files {
+        let name = input
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("Input has no filename"))?
+            .to_string_lossy();
+        let default_name = if encrypt {
+            format!("{name}.enc")
+        } else if let Some(stripped) = name.strip_suffix(".enc") {
+            stripped.to_owned()
+        } else {
+            format!("{name}.dec")
+        };
+        let output_name = pattern
+            .map(|value| value.replace("{name}", &name))
+            .unwrap_or(default_name);
+        if Path::new(&output_name).components().count() != 1
+            || output_name == "."
+            || output_name == ".."
+        {
+            return Err(anyhow::anyhow!(
+                "Output pattern must produce a single filename"
+            ));
+        }
+        let relative_parent = v2_relative_parent(input, &input_root, flatten)?;
+        let output = output_root.join(relative_parent).join(output_name);
+        if input_paths.contains(&output) || !used.insert(output.clone()) {
+            return Err(anyhow::anyhow!(
+                "Output path overlaps an input or another output: {}",
+                output.display()
+            ));
+        }
+        paths.push((input.clone(), output));
+    }
+    Ok(paths)
+}
+
+fn load_public_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
     let parser = KeyParser::new();
 
     // Try to detect the format
     let format = parser
-        .detect_format(&key_data)
+        .detect_format(key_data)
         .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
 
     parser
-        .parse_public_key(&key_data, format)
+        .parse_public_key(key_data, format)
         .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
 }
 
-fn load_private_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
-    let key_data = fs::read(key_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
-
+fn load_private_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
     let parser = KeyParser::new();
 
     // Try to detect the format
     let format = parser
-        .detect_format(&key_data)
+        .detect_format(key_data)
         .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
 
     parser
-        .parse_private_key(&key_data, format)
+        .parse_private_key(key_data, format)
         .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
 }
 

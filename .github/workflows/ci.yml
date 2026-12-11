@@ -211,6 +211,59 @@ jobs:
       run: cargo build --locked --target x86_64-pc-windows-gnu --workspace --all-features
     - name: Run Windows GNU executable
       run: ./target/x86_64-pc-windows-gnu/debug/fluxencrypt-cli.exe --version
+    - name: Verify private key ACL on Windows
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli v2_private_key_acl_ -- --nocapture 2>&1 | tee acl-test.log
+        grep -Fq 'test commands::keygen::tests::v2_private_key_acl_excludes_inherited_users_read ... ok' acl-test.log
+    - name: Verify v2 keypair publication on Windows
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli keygen::v2_publication -- --nocapture 2>&1 | tee keypair-unit-test.log
+        for test_name in \
+          tests::new_public_key_has_normal_file_permissions \
+          tests::forced_rotation_preserves_public_permissions \
+          tests::existing_public_path_must_be_regular_and_bounded \
+          tests::same_basename_is_locked_across_distinct_handles \
+          lock_tests::different_basenames_have_independent_locks \
+          tests::long_public_basename_has_a_bounded_lock_filename \
+          tests::windows_case_aliases_share_keygen_lock \
+          tests::failed_private_publication_restores_previous_public_key \
+          tests::forced_rotation_failure_keeps_previous_pair \
+          tests::rollback_failure_retains_public_backup_for_recovery \
+          tests::absent_public_path_cannot_be_clobbered_after_check; do
+          if ! grep -Fq "test commands::keygen::v2_publication::$test_name ... ok" keypair-unit-test.log; then
+            echo "::error::Required Windows keygen test missing or failed: $test_name"
+            exit 1
+          fi
+        done
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_keygen_publication -- --nocapture 2>&1 | tee keypair-cli-test.log
+        for test_name in \
+          simultaneous_nonforce_keygen_keeps_a_matching_pair \
+          simultaneous_forced_rotations_keep_a_matching_pair \
+          publishes_private_and_public_keys_beyond_max_path; do
+          if ! grep -Fq "test $test_name ... ok" keypair-cli-test.log; then
+            echo "::error::Required Windows keygen CLI test missing or failed: $test_name"
+            exit 1
+          fi
+        done
+    - name: Verify CLI plaintext output ACL on Windows
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_windows_acl_regressions plaintext_output_has_private_acl -- --nocapture 2>&1 | tee cli-plaintext-acl-test.log
+        grep -Fq 'test test_v2_feedback_base64_plaintext_output_has_private_acl ... ok' cli-plaintext-acl-test.log
+        grep -Fq 'test test_v2_feedback_binary_plaintext_output_has_private_acl ... ok' cli-plaintext-acl-test.log
+    - name: Verify secure temp ACL decisions and staging on Windows
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib secure_temp::tests::private_acl_coalesces_equal_sids -- --exact --nocapture 2>&1 | tee sid-test.log
+        grep -Fq 'test secure_temp::tests::private_acl_coalesces_equal_sids ... ok' sid-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib secure_temp::tests::protected_temp_handles_long_absolute_and_relative_paths -- --exact --nocapture 2>&1 | tee long-path-test.log
+        grep -Fq 'test secure_temp::tests::protected_temp_handles_long_absolute_and_relative_paths ... ok' long-path-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --test v2_security records::long_windows_destinations_publish_encrypted_and_authenticated_files -- --exact --nocapture 2>&1 | tee long-path-v2-test.log
+        grep -Fq 'test records::long_windows_destinations_publish_encrypted_and_authenticated_files ... ok' long-path-v2-test.log
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib v2::tests::staging_regressions::stage_file_acl_excludes_inherited_users_read_before_plaintext -- --exact --nocapture 2>&1 | tee staging-acl-test.log
+        grep -Fq 'test v2::tests::staging_regressions::stage_file_acl_excludes_inherited_users_read_before_plaintext ... ok' staging-acl-test.log
 
   cross-compile-macos:
     name: Cross Compile (macOS)
@@ -240,6 +293,27 @@ jobs:
       env:
         TARGET: ${{ matrix.target }}
       run: cargo build --locked --target "$TARGET" --workspace --all-features
+    - name: Verify macOS keygen lock aliases
+      if: matrix.target == 'aarch64-apple-darwin'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli macos_normalization_aliases_share_keygen_lock -- --nocapture 2>&1 | tee macos-lock-alias-test.log
+        grep -Fq 'test commands::keygen::v2_publication::tests::macos_normalization_aliases_share_keygen_lock ... ok' macos-lock-alias-test.log
+    - name: Verify macOS public key ACL preservation
+      if: matrix.target == 'aarch64-apple-darwin'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt-cli --bin fluxencrypt-cli access_tests::macos_ -- --nocapture 2>&1 | tee macos-acl-test.log
+        grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_acl_survives_public_rotation_and_rollback ... ok' macos-acl-test.log
+        grep -Fq 'test commands::keygen::v2_publication::access_tests::macos_rotation_rejects_newly_inherited_write_ace_before_publication ... ok' macos-acl-test.log
+    - name: Reject inherited ACLs before macOS secret staging
+      if: matrix.target == 'aarch64-apple-darwin'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt --lib secure_temp::macos::tests:: -- --nocapture 2>&1 | tee macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::private_temp_remains_acl_free_after_persistence ... ok' macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::rejects_inherited_read_acl_before_creating_private_temp ... ok' macos-secret-acl-test.log
+        grep -Fq 'test secure_temp::macos::tests::readless_parent_without_acl_supports_private_temp ... ok' macos-secret-acl-test.log
 
   benchmark:
     permissions:
@@ -267,6 +341,22 @@ jobs:
         set -euo pipefail
         cargo bench --locked --bench encryption_benchmarks -- --output-format bencher | tee benchmark_output.txt
         grep -Eq '^test .* \.\.\. bench: +[0-9]' benchmark_output.txt
+        for case in rsa4096_v1_encrypt hybrid_p256_mlkem768_v2_encrypt rsa4096_v1_decrypt hybrid_p256_mlkem768_v2_decrypt; do
+          grep -Eq "^test file_1mib_v1_vs_v2/${case} \.\.\. bench: +[0-9]" benchmark_output.txt
+        done
+    - name: Report v1 and v2 format sizes
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo test --locked -p fluxencrypt --release --test v2_format_metrics -- --nocapture | tee v2_format_sizes.txt
+        grep -q '^size,stream,p256_mlkem768_v2,' v2_format_sizes.txt
+    - name: Upload v2 comparison data
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: v2-format-and-throughput
+        path: |
+          benchmark_output.txt
+          v2_format_sizes.txt
     - name: Store benchmark result
       uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1.22.2
       with:

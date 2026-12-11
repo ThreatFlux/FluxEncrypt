@@ -14,15 +14,9 @@ feature-depth = 1
 unmaintained = "all"
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-ignore = [
-    # RUSTSEC-2023-0071: Marvin Attack - timing sidechannel in RSA crate
-    # No fix available yet, tracked at https://github.com/RustCrypto/RSA/issues/626
-    # Private-key operations are affected, including remotely measurable timing.
-    # Private RSA-OAEP now uses AWS-LC; rsa remains for key formats/public operations.
-    # scripts/check-rsa-scope.py guards the former private-call path. The public
-    # raw key accessor remains outside this guarantee; see docs/security/rsa-advisory.md.
-    "RUSTSEC-2023-0071"
-]
+# Keep the current workspace dependency graph free of advisory exceptions.
+# The separate published-0.5 compatibility harness has its own lockfile.
+ignore = []
 
 [licenses]
 allow = [

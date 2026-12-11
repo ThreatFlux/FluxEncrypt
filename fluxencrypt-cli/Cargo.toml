@@ -40,9 +40,11 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+zeroize = { workspace = true }
 
 # File and path utilities
 glob = "0.3.4"
+tempfile = { workspace = true }
 
 # System utilities
 dirs = "7.0.0"
@@ -51,9 +53,15 @@ dirs = "7.0.0"
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [features]
 default = ["parallel"]

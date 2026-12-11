@@ -20,6 +20,14 @@ aws-lc-rs = { workspace = true }
 rsa = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
+hpke = { workspace = true }
+ml-kem = { workspace = true }
+hybrid-array = { workspace = true }
+rand_core = { workspace = true }
+rand_chacha = { workspace = true }
+shake = { workspace = true }
+subtle = { workspace = true }
+tempfile = { workspace = true }
 
 # Encoding and serialization
 base64 = { workspace = true }
@@ -41,11 +49,17 @@ log = { workspace = true }
 # Encoding for symmetric cipher
 hex = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 criterion = { workspace = true }
 proptest = { workspace = true }
 hex = { workspace = true }
-tempfile = { workspace = true }
 env_logger = { workspace = true }
 
 [features]
@@ -53,22 +67,6 @@ default = ["serde", "parallel"]
 serde = ["dep:serde", "dep:serde_json"]
 parallel = ["dep:rayon"]
 std = []
-
-[[example]]
-name = "basic_encryption"
-required-features = ["serde"]
-
-[[example]]
-name = "file_encryption"
-required-features = ["serde"]
-
-[[example]]
-name = "key_management"
-required-features = ["serde"]
-
-[[example]]
-name = "environment_config"
-required-features = ["serde"]
 
 [[bench]]
 name = "encryption_benchmarks"

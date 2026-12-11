@@ -1,36 +1,30 @@
 //! # FluxEncrypt
 //!
-//! A high-performance, secure encryption SDK for Rust applications, providing both
-//! hybrid encryption capabilities and streaming data protection with enterprise-grade
-//! security features.
+//! Versioned recipient encryption for Rust applications. New encryption uses a
+//! P-256 + ML-KEM-768 hybrid recipient by default. The original RSA API remains
+//! available for reading and migrating existing data.
 //!
 //! ## Features
 //!
-//! - **Hybrid Encryption**: Combines RSA-OAEP (4096-bit default) and AES-GCM for optimal security and performance
-//! - **Stream Processing**: Handle large files and data streams efficiently  
-//! - **Memory Safety**: Automatic secret zeroization and secure memory handling
-//! - **Performance**: Hardware-accelerated cryptographic operations
-//! - **Flexibility**: Configurable security parameters, multiple key formats, and base64 encoding support
+//! - **V2 recipient encryption**: Typed HPKE suites with a hybrid default, plus
+//!   explicit classical and post-quantum profiles
+//! - **Bounded streaming**: Authenticated records, a required terminal record,
+//!   and staged file output
+//! - **Legacy compatibility**: Explicit RSA key and ciphertext APIs
 //!
 //! ## Quick Start
 //!
 //! ```rust,no_run
-//! use fluxencrypt::{Config, HybridCipher};
-//! use fluxencrypt::keys::KeyPair;
+//! use fluxencrypt::{RecipientKeyPair, RecipientSuite, V2Cipher};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // Generate a new key pair (4096-bit recommended for production)
-//! let keypair = KeyPair::generate(4096)?;
+//! let keypair = RecipientKeyPair::generate(RecipientSuite::default())?;
+//! let cipher = V2Cipher::default();
 //!
-//! // Create cipher with default configuration
-//! let cipher = HybridCipher::new(Config::default());
-//!
-//! // Encrypt data
 //! let plaintext = b"Hello, FluxEncrypt!";
-//! let ciphertext = cipher.encrypt(keypair.public_key(), plaintext)?;
+//! let ciphertext = cipher.encrypt_blob(&[keypair.public_key().clone()], plaintext)?;
 //!
-//! // Decrypt data
-//! let decrypted = cipher.decrypt(keypair.private_key(), &ciphertext)?;
+//! let decrypted = cipher.decrypt_blob(keypair.private_key(), &ciphertext)?;
 //! assert_eq!(plaintext, &decrypted[..]);
 //! # Ok(())
 //! # }
@@ -38,10 +32,10 @@
 //!
 //! ## Module Organization
 //!
-//! - [`encryption`] - Core encryption and decryption functionality
-//! - [`keys`] - Key generation, parsing, and management
+//! - [`v2`] - New recipient encryption, key bundles, and authenticated envelopes
+//! - [`encryption`] and [`keys`] - Legacy RSA encryption and key management
 //! - [`mod@env`] - Environment-based secret management
-//! - [`stream`] - Streaming encryption for large datasets
+//! - [`stream`] - Legacy RSA streaming encryption
 //! - [`config`] - Configuration options and builders
 //! - [`error`] - Error types and handling
 
@@ -56,14 +50,25 @@ pub mod encryption;
 pub mod env;
 pub mod error;
 pub mod keys;
+// Windows file creation needs a descriptor installed atomically via Win32.
+// Keep the audited FFI isolated behind a safe constructor in this module.
+#[cfg_attr(windows, allow(unsafe_code))]
+mod secure_temp;
 pub mod stream;
 pub mod symmetric;
+pub mod v2;
 
 // Re-export commonly used types
 pub use config::Config;
 pub use encryption::HybridCipher;
 pub use error::{FluxError, Result};
+// Internal CLI infrastructure; not part of the documented public API.
+#[doc(hidden)]
+pub use secure_temp::{publication_path, secure_tempfile_in};
 pub use symmetric::SymmetricCipher;
+pub use v2::{
+    RecipientKeyPair, RecipientPrivateKey, RecipientPublicKey, RecipientSuite, V2Cipher, V2Header,
+};
 
 use encryption::hybrid::HybridCipher as InternalHybridCipher;
 use keys::{KeyPair, PrivateKey, PublicKey};
@@ -73,7 +78,7 @@ use stream::{FileStreamCipher, StreamCipher};
 /// Current version of the FluxEncrypt library
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Main FluxEncrypt cryptographic engine providing unified access to all encryption functionality
+/// Compatibility facade with explicit v2 methods alongside the legacy RSA API.
 #[derive(Debug)]
 pub struct Cryptum {
     config: Config,
@@ -110,22 +115,42 @@ impl Cryptum {
         &self.config
     }
 
-    /// Generate a new RSA key pair
+    /// Generate a legacy RSA key pair for compatibility with existing data.
     pub fn generate_keypair(&self, key_size: usize) -> Result<KeyPair> {
         KeyPair::generate(key_size)
     }
 
-    /// Encrypt data using hybrid encryption
+    /// Generate a typed v2 recipient key pair. The default suite is the
+    /// P-256 + ML-KEM-768 hybrid profile.
+    pub fn generate_recipient_keypair(&self, suite: RecipientSuite) -> Result<RecipientKeyPair> {
+        RecipientKeyPair::generate(suite)
+    }
+
+    /// Encrypt a bounded v2 blob using the recipients' typed suite.
+    pub fn encrypt_v2(
+        &self,
+        recipients: &[RecipientPublicKey],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        V2Cipher::new(self.config.clone()).encrypt_blob(recipients, plaintext)
+    }
+
+    /// Decrypt a v2 blob with no fallback to legacy RSA.
+    pub fn decrypt_v2(&self, private: &RecipientPrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        V2Cipher::new(self.config.clone()).decrypt_blob(private, ciphertext)
+    }
+
+    /// Encrypt using the legacy RSA envelope. Use `encrypt_v2` for new data.
     pub fn encrypt(&self, public_key: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
         self.hybrid_cipher.encrypt(public_key, plaintext)
     }
 
-    /// Decrypt data using hybrid encryption
+    /// Decrypt a legacy RSA envelope. Use `decrypt_v2` for v2 data.
     pub fn decrypt(&self, private_key: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>> {
         self.hybrid_cipher.decrypt(private_key, ciphertext)
     }
 
-    /// Encrypt a file using streaming encryption
+    /// Encrypt a file using the legacy RSA stream format.
     pub fn encrypt_file<P: AsRef<Path>>(
         &self,
         input_path: P,
@@ -136,7 +161,7 @@ impl Cryptum {
             .encrypt_file(input_path, output_path, public_key, None)
     }
 
-    /// Decrypt a file using streaming decryption
+    /// Decrypt a file using the legacy RSA stream format.
     pub fn decrypt_file<P: AsRef<Path>>(
         &self,
         input_path: P,
@@ -147,7 +172,7 @@ impl Cryptum {
             .decrypt_file(input_path, output_path, private_key, None)
     }
 
-    /// Encrypt a file with progress callback
+    /// Encrypt a file using the legacy RSA stream format and progress callback.
     pub fn encrypt_file_with_progress<P: AsRef<Path>>(
         &self,
         input_path: P,
@@ -159,7 +184,7 @@ impl Cryptum {
             .encrypt_file(input_path, output_path, public_key, Some(progress))
     }
 
-    /// Decrypt a file with progress callback
+    /// Decrypt a file using the legacy RSA stream format and progress callback.
     pub fn decrypt_file_with_progress<P: AsRef<Path>>(
         &self,
         input_path: P,
@@ -171,22 +196,22 @@ impl Cryptum {
             .decrypt_file(input_path, output_path, private_key, Some(progress))
     }
 
-    /// Access the hybrid cipher for advanced operations
+    /// Access the legacy RSA hybrid cipher for advanced operations.
     pub fn hybrid_cipher(&self) -> &InternalHybridCipher {
         &self.hybrid_cipher
     }
 
-    /// Access the stream cipher for advanced operations
+    /// Access the legacy RSA stream cipher for advanced operations.
     pub fn stream_cipher(&self) -> &StreamCipher {
         &self.stream_cipher
     }
 
-    /// Access the file cipher for advanced operations
+    /// Access the legacy RSA file cipher for advanced operations.
     pub fn file_cipher(&self) -> &FileStreamCipher {
         &self.file_cipher
     }
 
-    /// Get batch processor for multiple file operations
+    /// Get the legacy RSA batch processor for multiple file operations.
     pub fn batch_processor(&self) -> stream::BatchProcessor {
         stream::BatchProcessor::new(self.config.clone())
     }

@@ -10,13 +10,17 @@ use fluxencrypt::keys::{
     KeyPair,
     storage::{KeyStorage, StorageOptions},
 };
+use fluxencrypt::{RecipientKeyPair, RecipientSuite};
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Generate a new RSA key pair
+mod v2_publication;
+use v2_publication::{ExistingTargets, lock_keygen_basename, write_v2_keypair};
+
+/// Generate a v2 recipient key pair (or explicitly select legacy RSA)
 #[derive(Args)]
 pub struct KeygenCommand {
     /// Output directory for the key files
@@ -37,9 +41,17 @@ pub struct KeygenCommand {
     )]
     name: String,
 
-    /// RSA key size in bits
-    #[arg(short = 's', long, value_parser = parse_key_size, default_value = "4096", help = "RSA key size (2048, 3072, or 4096)")]
+    /// RSA key size in bits; selecting this also explicitly selects legacy RSA
+    #[arg(short = 's', long, value_parser = parse_key_size, conflicts_with = "suite", help = "Legacy RSA key size (2048, 3072, or 4096)")]
     key_size: Option<RsaKeySize>,
+
+    /// V2 recipient suite (default: hybrid-p256-mlkem768)
+    #[arg(long, value_parser = crate::commands::v2::parse_suite, conflicts_with = "legacy_rsa")]
+    suite: Option<RecipientSuite>,
+
+    /// Generate an RSA key pair for legacy interoperability
+    #[arg(long, conflicts_with = "suite")]
+    legacy_rsa: bool,
 
     /// Overwrite existing key files without prompting
     #[arg(long, help = "Overwrite existing files without confirmation")]
@@ -76,6 +88,10 @@ fn parse_key_size(s: &str) -> Result<RsaKeySize, String> {
 }
 
 pub fn execute(cmd: KeygenCommand) -> CommandResult {
+    if !cmd.legacy_rsa && cmd.key_size.is_none() {
+        return execute_v2(cmd);
+    }
+
     let KeygenCommand {
         output_dir,
         name,
@@ -85,6 +101,8 @@ pub fn execute(cmd: KeygenCommand) -> CommandResult {
         password,
         show_public,
         base64,
+        suite: _,
+        legacy_rsa: _,
     } = cmd;
 
     // Get final parameters (interactive or default)
@@ -120,6 +138,70 @@ pub fn execute(cmd: KeygenCommand) -> CommandResult {
     )?;
 
     Ok(())
+}
+
+fn execute_v2(cmd: KeygenCommand) -> CommandResult {
+    let suite = select_v2_suite(&cmd)?;
+    create_output_directory(&cmd.output_dir)?;
+    let public_path =
+        fluxencrypt::publication_path(&cmd.output_dir.join(format!("{}.pub", cmd.name)))?;
+    let private_path =
+        fluxencrypt::publication_path(&cmd.output_dir.join(format!("{}.fek", cmd.name)))?;
+    let _lock = lock_keygen_basename(&public_path)?;
+    let existing = ExistingTargets::inspect(&public_path, &private_path)?;
+    check_existing_files(&public_path, &private_path, cmd.force)?;
+
+    let pair = RecipientKeyPair::generate(suite)?;
+    write_v2_keypair(&pair, &public_path, &private_path, existing, cmd.base64)?;
+    println!("Generated {} recipient keys", suite.name());
+    println!("  Public key: {}", public_path.display());
+    println!("  Private key: {}", private_path.display());
+    if cmd.show_public {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        println!("{}", STANDARD.encode(pair.public_key().to_bytes()));
+    }
+    Ok(())
+}
+
+fn select_v2_suite(cmd: &KeygenCommand) -> anyhow::Result<RecipientSuite> {
+    if cmd.password.is_some() {
+        return Err(anyhow::anyhow!(
+            "Password-protected v2 private key export is not available; choose a protected key store"
+        ));
+    }
+    if cmd.interactive && cmd.suite.is_some() {
+        return Err(anyhow::anyhow!(
+            "--interactive cannot be combined with --suite"
+        ));
+    }
+    if cmd.interactive {
+        const LABELS: [&str; 7] = [
+            "P-256 + ML-KEM-768 (default)",
+            "P-384 + ML-KEM-1024",
+            "P-256 only",
+            "P-384 only",
+            "ML-KEM-512 only",
+            "ML-KEM-768 only",
+            "ML-KEM-1024 only",
+        ];
+        let suites = [
+            RecipientSuite::HybridP256MlKem768,
+            RecipientSuite::HybridP384MlKem1024,
+            RecipientSuite::P256,
+            RecipientSuite::P384,
+            RecipientSuite::MlKem512,
+            RecipientSuite::MlKem768,
+            RecipientSuite::MlKem1024,
+        ];
+        let selection = Select::new()
+            .with_prompt("Recipient suite")
+            .items(LABELS)
+            .default(0)
+            .interact()?;
+        Ok(suites[selection])
+    } else {
+        Ok(cmd.suite.unwrap_or_default())
+    }
 }
 
 /// Run interactive key generation with prompts
@@ -481,8 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn test_default_key_size_is_4096() {
-        // The default value in the struct should be "4096"
+    fn test_default_keygen_selects_v2() {
         #[derive(Parser)]
         struct TestCli {
             #[command(flatten)]
@@ -490,8 +571,9 @@ mod tests {
         }
 
         let cli = TestCli::parse_from(["test"]);
-        // Default should parse to 4096
-        assert_eq!(cli.keygen.key_size, Some(RsaKeySize::Rsa4096));
+        assert_eq!(cli.keygen.key_size, None);
+        assert_eq!(cli.keygen.suite, None);
+        assert!(!cli.keygen.legacy_rsa);
     }
 
     #[test]
@@ -509,5 +591,316 @@ mod tests {
         // Test with base64 flag
         let cli = TestCli::parse_from(["test", "--base64"]);
         assert!(cli.keygen.base64);
+    }
+
+    #[cfg(windows)]
+    fn expected_current_acl_ace_count() -> u32 {
+        use windows_sys::Win32::Security::{TOKEN_USER, WinLocalSystemSid};
+
+        let user = current_user_sid_buffer();
+        // SAFETY: GetTokenInformation filled the aligned TOKEN_USER buffer.
+        let user_sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
+        assert!(!user_sid.is_null());
+        let system = well_known_sid(WinLocalSystemSid);
+        // SAFETY: Both SID buffers remain live and contain valid SIDs.
+        if unsafe {
+            windows_sys::Win32::Security::EqualSid(user_sid, system.as_ptr().cast_mut().cast())
+        } != 0
+        {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_user_sid_buffer() -> Vec<usize> {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        struct Token(HANDLE);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                // SAFETY: OpenProcessToken returned this owned handle.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        let mut handle = null_mut();
+        // SAFETY: The process pseudo-handle is valid and handle is writable.
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) },
+            0
+        );
+        let token = Token(handle);
+        let mut bytes = 0u32;
+        // SAFETY: This call obtains the required TOKEN_USER buffer size.
+        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut bytes) };
+        assert!((bytes as usize) >= size_of::<TOKEN_USER>());
+        let mut user = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: The aligned buffer has at least bytes writable bytes.
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    user.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                )
+            },
+            0
+        );
+        user
+    }
+
+    #[cfg(windows)]
+    fn well_known_sid(kind: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<usize> {
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE};
+
+        let mut sid = vec![0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        let mut bytes = SECURITY_MAX_SID_SIZE;
+        // SAFETY: The aligned buffer has SECURITY_MAX_SID_SIZE writable bytes.
+        assert_ne!(
+            unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut bytes) },
+            0
+        );
+        sid
+    }
+
+    #[cfg(windows)]
+    struct Descriptor(*mut std::ffi::c_void);
+
+    #[cfg(windows)]
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocates this descriptor with LocalAlloc.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+        }
+    }
+
+    #[cfg(windows)]
+    struct AclSnapshot {
+        control: u16,
+        ace_count: u32,
+        bytes: Vec<u8>,
+    }
+
+    #[cfg(windows)]
+    fn private_key_file_on_inherited_users_directory() -> (tempfile::TempDir, std::fs::File) {
+        let directory = tempfile::tempdir().unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(directory.path())
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(
+            grant.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+        let path = directory.path().join("recipient.fek");
+        v2_publication::stage_private(&path, b"private test bytes")
+            .unwrap()
+            .persist_noclobber(&path)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"private test bytes");
+        (directory, std::fs::File::open(&path).unwrap())
+    }
+
+    #[cfg(windows)]
+    fn read_file_descriptor(
+        file: &std::fs::File,
+    ) -> (Descriptor, *mut windows_sys::Win32::Security::ACL) {
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
+
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor = null_mut();
+        // SAFETY: The file handle is valid and output pointers are writable.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        let owner = Descriptor(descriptor);
+        assert_eq!(status, 0);
+        assert!(!owner.0.is_null() && !dacl.is_null());
+        (owner, dacl)
+    }
+
+    #[cfg(windows)]
+    fn descriptor_control(descriptor: &Descriptor) -> u16 {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_SELF_RELATIVE};
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: GetSecurityInfo returned this live descriptor.
+        assert_ne!(
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
+            0
+        );
+        assert_ne!(control & SE_SELF_RELATIVE, 0);
+        control
+    }
+
+    #[cfg(windows)]
+    fn acl_information(
+        dacl: *mut windows_sys::Win32::Security::ACL,
+    ) -> windows_sys::Win32::Security::ACL_SIZE_INFORMATION {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::{
+            ACL_SIZE_INFORMATION, AclSizeInformation, GetAclInformation,
+        };
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: dacl points into the live descriptor and info is writable.
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+        info
+    }
+
+    #[cfg(windows)]
+    fn copy_acl_bytes(
+        descriptor: &Descriptor,
+        dacl: *mut windows_sys::Win32::Security::ACL,
+        info: &windows_sys::Win32::Security::ACL_SIZE_INFORMATION,
+    ) -> Vec<u8> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::{ACL, GetSecurityDescriptorLength};
+        // SAFETY: The self-relative descriptor is live and validated by read_acl_snapshot.
+        let descriptor_len = unsafe { GetSecurityDescriptorLength(descriptor.0) } as usize;
+        let descriptor_start = descriptor.0 as usize;
+        let acl_start = dacl as usize;
+        let descriptor_end = descriptor_start.checked_add(descriptor_len).unwrap();
+        let acl_len = info.AclBytesInUse as usize;
+        let acl_end = acl_start.checked_add(acl_len).unwrap();
+        assert!(acl_len >= size_of::<ACL>());
+        assert!(acl_start >= descriptor_start && acl_end <= descriptor_end);
+        // SAFETY: The complete ACL header is in the validated descriptor range.
+        assert!(acl_len <= unsafe { (*dacl).AclSize as usize });
+        // SAFETY: The used ACL bytes lie inside the live descriptor allocation.
+        unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), acl_len).to_vec() }
+    }
+
+    #[cfg(windows)]
+    fn read_acl_snapshot(file: &std::fs::File) -> AclSnapshot {
+        use windows_sys::Win32::Security::{IsValidAcl, IsValidSecurityDescriptor};
+        let (descriptor, dacl) = read_file_descriptor(file);
+        let control = descriptor_control(&descriptor);
+        // SAFETY: Both pointers came from the live GetSecurityInfo descriptor.
+        assert_ne!(unsafe { IsValidSecurityDescriptor(descriptor.0) }, 0);
+        assert_ne!(unsafe { IsValidAcl(dacl) }, 0);
+        let info = acl_information(dacl);
+        let bytes = copy_acl_bytes(&descriptor, dacl, &info);
+        AclSnapshot {
+            control,
+            ace_count: info.AceCount,
+            bytes,
+        }
+    }
+
+    #[cfg(windows)]
+    fn private_acl_sids(snapshot: &AclSnapshot) -> Vec<&[u8]> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Security::ACL;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        let mut offset = size_of::<ACL>();
+        let mut sids = Vec::new();
+        for _ in 0..snapshot.ace_count {
+            let header = snapshot
+                .bytes
+                .get(offset..offset.checked_add(4).unwrap())
+                .unwrap();
+            let ace_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+            let sid = checked_private_ace_sid(&snapshot.bytes, offset, FILE_ALL_ACCESS)
+                .expect("private ACL contains a malformed access-allowed ACE");
+            sids.push(sid);
+            offset = offset.checked_add(ace_len).unwrap();
+        }
+        assert_eq!(offset, snapshot.bytes.len());
+        sids
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2_private_key_acl_excludes_inherited_users_read() {
+        use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+        // S-1-5-32-545 (BUILTIN\Users), encoded as a Windows SID.
+        const BUILTIN_USERS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+        let (_directory, file) = private_key_file_on_inherited_users_directory();
+        let snapshot = read_acl_snapshot(&file);
+        assert_ne!(
+            snapshot.control & SE_DACL_PROTECTED,
+            0,
+            "private file inherited its parent ACL"
+        );
+        // The user and SYSTEM are the same principal when this test runs as LocalSystem.
+        assert_eq!(snapshot.ace_count, expected_current_acl_ace_count());
+        for sid_bytes in private_acl_sids(&snapshot) {
+            assert_ne!(
+                sid_bytes, BUILTIN_USERS_SID,
+                "private ACL grants BUILTIN Users"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn checked_private_ace_sid(acl: &[u8], offset: usize, expected_mask: u32) -> Option<&[u8]> {
+        let header = acl.get(offset..offset.checked_add(4)?)?;
+        let ace_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let ace = acl.get(offset..offset.checked_add(ace_len)?)?;
+        if ace.len() < 16
+            || ace[0] != 0 // ACCESS_ALLOWED_ACE_TYPE
+            || ace[1] != 0 // Private ACLs must not contain inherited ACEs.
+            || u32::from_le_bytes(ace[4..8].try_into().ok()?) != expected_mask
+        {
+            return None;
+        }
+        let sid = &ace[8..];
+        let subauthorities = usize::from(sid[1]);
+        if sid[0] != 1 || subauthorities > 15 || sid.len() != 8 + 4 * subauthorities {
+            return None;
+        }
+        Some(sid)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_ace_parser_rejects_truncated_sid() {
+        let mask = windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        let mut acl = vec![0u8; 8];
+        let mut ace = [0u8; 20];
+        ace[2..4].copy_from_slice(&20u16.to_le_bytes());
+        ace[4..8].copy_from_slice(&mask.to_le_bytes());
+        ace[8..].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        acl.extend_from_slice(&ace);
+        assert_eq!(checked_private_ace_sid(&acl, 8, mask), Some(&ace[8..]));
+        assert_eq!(checked_private_ace_sid(&acl[..27], 8, mask), None);
+        acl[10..12].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(checked_private_ace_sid(&acl, 8, mask), None);
     }
 }
