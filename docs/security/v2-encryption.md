@@ -82,6 +82,8 @@ checked before writing secrets. Staging fails if the access policy cannot be
 verified. This covers private key export and decrypted plaintext output. Use
 an output directory whose owner and path components are trusted: they must not
 change its ACL or swap the checked path during staging.
+On every Unix target, staging also verifies the opened temporary file is mode
+0600 before writing; filesystems that broaden that mode are rejected.
 
 If an output directory changes from private to shared, its existing Unix lock
 directory and lock files can still have private permissions. Before allowing

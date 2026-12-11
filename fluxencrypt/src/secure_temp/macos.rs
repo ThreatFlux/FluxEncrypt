@@ -107,6 +107,7 @@ mod tests {
 
         let error = crate::secure_tempfile_in(directory.path()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("parent directory"));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 

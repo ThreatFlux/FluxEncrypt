@@ -75,17 +75,56 @@ fn checked_access_allowed_ace_sid(
 
 /// Create a private temporary file in `parent`, removed on drop unless persisted.
 ///
-/// Uses tempfile's private default permissions on non-Windows platforms and
-/// rejects macOS parents with extended ACLs before a staging inode exists and
-/// verifies the new inode's ACL before callers can write secret data.
+/// Verifies tempfile's private Unix permissions before callers can write secret
+/// data. On macOS, rejects parents with extended ACLs before a staging inode
+/// exists and verifies the new inode's ACL as well.
 #[cfg(not(windows))]
 pub fn secure_tempfile_in(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     #[cfg(target_os = "macos")]
     macos::reject_parent_acl(parent)?;
     let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    reject_non_private_unix_mode(temporary.as_file())?;
     #[cfg(target_os = "macos")]
     macos::reject_extended_acl(temporary.as_file(), "staging file")?;
     Ok(temporary)
+}
+
+#[cfg(unix)]
+fn reject_non_private_unix_mode(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Read the opened inode, not its path. Some filesystems derive effective
+    // modes from mount options and do not honor tempfile's requested 0600.
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("private temporary file mode must be 0600, got {mode:03o}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod unix_mode_tests {
+    use super::reject_non_private_unix_mode;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rejects_broadened_read_permissions_on_open_inode() {
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        assert!(reject_non_private_unix_mode(temporary.as_file()).is_ok());
+        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            reject_non_private_unix_mode(temporary.as_file())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
