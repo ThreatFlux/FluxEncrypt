@@ -16,7 +16,9 @@ use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+
+mod v2_publication;
+use v2_publication::{ExistingTargets, lock_keygen_basename, write_v2_keypair};
 
 /// Generate a v2 recipient key pair (or explicitly select legacy RSA)
 #[derive(Args)]
@@ -141,12 +143,16 @@ pub fn execute(cmd: KeygenCommand) -> CommandResult {
 fn execute_v2(cmd: KeygenCommand) -> CommandResult {
     let suite = select_v2_suite(&cmd)?;
     create_output_directory(&cmd.output_dir)?;
-    let public_path = cmd.output_dir.join(format!("{}.pub", cmd.name));
-    let private_path = cmd.output_dir.join(format!("{}.fek", cmd.name));
+    let public_path =
+        fluxencrypt::publication_path(&cmd.output_dir.join(format!("{}.pub", cmd.name)))?;
+    let private_path =
+        fluxencrypt::publication_path(&cmd.output_dir.join(format!("{}.fek", cmd.name)))?;
+    let _lock = lock_keygen_basename(&public_path)?;
+    let existing = ExistingTargets::inspect(&public_path, &private_path)?;
     check_existing_files(&public_path, &private_path, cmd.force)?;
 
     let pair = RecipientKeyPair::generate(suite)?;
-    write_v2_keypair(&pair, &public_path, &private_path, cmd.base64)?;
+    write_v2_keypair(&pair, &public_path, &private_path, existing, cmd.base64)?;
     println!("Generated {} recipient keys", suite.name());
     println!("  Public key: {}", public_path.display());
     println!("  Private key: {}", private_path.display());
@@ -196,43 +202,6 @@ fn select_v2_suite(cmd: &KeygenCommand) -> anyhow::Result<RecipientSuite> {
     } else {
         Ok(cmd.suite.unwrap_or_default())
     }
-}
-
-fn write_v2_keypair(
-    pair: &RecipientKeyPair,
-    public_path: &Path,
-    private_path: &Path,
-    base64: bool,
-) -> CommandResult {
-    let public_bytes = pair.public_key().to_bytes();
-    let private_bytes = Zeroizing::new(pair.private_key().to_bytes());
-    if base64 {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        std::fs::write(public_path, STANDARD.encode(&public_bytes))?;
-        let encoded = Zeroizing::new(STANDARD.encode(&*private_bytes));
-        write_private_bytes_securely(private_path, encoded.as_bytes())?;
-    } else {
-        std::fs::write(public_path, &public_bytes)?;
-        write_private_bytes_securely(private_path, &private_bytes)?;
-    }
-    Ok(())
-}
-
-fn write_private_bytes_securely(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temporary = fluxencrypt::secure_tempfile_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file_mut()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
 }
 
 /// Run interactive key generation with prompts
@@ -738,7 +707,10 @@ mod tests {
             String::from_utf8_lossy(&grant.stderr)
         );
         let path = directory.path().join("recipient.fek");
-        write_private_bytes_securely(&path, b"private test bytes").unwrap();
+        v2_publication::stage_private(&path, b"private test bytes")
+            .unwrap()
+            .persist_noclobber(&path)
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"private test bytes");
         (directory, std::fs::File::open(&path).unwrap())
     }
