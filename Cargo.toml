@@ -32,7 +32,7 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 
 # Encoding and serialization
 base64 = "0.23.1"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 # Error handling
@@ -51,7 +51,7 @@ colored = "3.1.1"
 dialoguer = "0.12.1"
 
 # Logging
-env_logger = "0.11.12"
+env_logger = "0.11.13"
 log = "0.4.35"
 
 # Testing
