@@ -139,7 +139,7 @@ fn open_lock_directory(parent: &OwnedFd, desired: Mode, group: Option<Gid>) -> i
     };
     let stat = fs::fstat(&directory)?;
     let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
-    if stat.st_mode as u32 & 0o7777 != desired.as_raw_mode() as u32 || needs_group {
+    if stat.st_mode as u64 & 0o7777 != desired.as_raw_mode() as u64 || needs_group {
         if stat.st_uid == geteuid().as_raw() {
             let repair = || {
                 fs::openat(
@@ -267,11 +267,11 @@ fn repair_or_wait<Fd: AsFd>(
     group: Option<Gid>,
     kind: &'static str,
 ) -> io::Result<()> {
-    let required = desired.as_raw_mode() as u32;
+    let required = desired.as_raw_mode() as u64;
     for attempt in 0..100 {
         let stat = fs::fstat(fd)?;
         let needs_group = group.is_some_and(|gid| stat.st_gid != gid.as_raw());
-        let current = stat.st_mode as u32 & 0o7777;
+        let current = stat.st_mode as u64 & 0o7777;
         if !needs_group && current == required {
             return Ok(());
         }
@@ -301,16 +301,16 @@ mod tests {
     fn asymmetric_parent_does_not_grant_its_group_write_access() {
         let (directory, file, group_access) = desired_modes(0o713);
         assert!(!group_access);
-        assert_eq!(directory.as_raw_mode() as u32 & 0o070, 0);
-        assert_eq!(file.as_raw_mode() as u32 & 0o060, 0);
+        assert_eq!(directory.as_raw_mode() as u64 & 0o070, 0);
+        assert_eq!(file.as_raw_mode() as u64 & 0o060, 0);
     }
 
     #[test]
     fn readless_shared_parent_does_not_expose_lock_basenames() {
         let (directory, file, group_access) = desired_modes(0o733);
         assert!(group_access);
-        assert_eq!(directory.as_raw_mode() as u32, 0o3733);
-        assert_eq!(file.as_raw_mode() as u32, 0o666);
+        assert_eq!(directory.as_raw_mode() as u64, 0o3733);
+        assert_eq!(file.as_raw_mode() as u64, 0o666);
 
         let output = tempfile::tempdir().unwrap();
         std::fs::set_permissions(output.path(), std::fs::Permissions::from_mode(0o733)).unwrap();
@@ -336,7 +336,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let lock_dir = output.path().join(LOCK_DIRECTORY);
         std::fs::create_dir(&lock_dir).unwrap();
-        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         drop(lock_keygen_basename(&output.path().join("recipient.pub")).unwrap());
         assert_eq!(
