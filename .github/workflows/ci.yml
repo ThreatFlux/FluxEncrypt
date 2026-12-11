@@ -220,7 +220,7 @@ jobs:
       run: |
         set -euo pipefail
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --bin fluxencrypt-cli keygen::v2_publication::tests -- --nocapture 2>&1 | tee keypair-unit-test.log
-        grep -Eq 'test result: ok[.] 4 passed; 0 failed' keypair-unit-test.log
+        grep -Eq 'test result: ok[.] 8 passed; 0 failed' keypair-unit-test.log
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt-cli --test v2_keygen_publication -- --nocapture 2>&1 | tee keypair-cli-test.log
         grep -Eq 'test result: ok[.] 3 passed; 0 failed' keypair-cli-test.log
     - name: Verify CLI plaintext output ACL on Windows
