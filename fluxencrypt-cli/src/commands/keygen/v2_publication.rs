@@ -308,3 +308,5 @@ fn rollback_public(path: &Path, backup: Option<NamedTempFile>) -> io::Result<()>
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod unix_tests;
