@@ -125,6 +125,36 @@ fn test_v2_feedback_base64_decrypt_does_not_clobber() {
 }
 
 #[test]
+fn test_v2_feedback_verify_accepts_default_base64_output() {
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    let encoded = dir.path().join("ciphertext.b64");
+    cli()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--data", "authenticated content", "--output"])
+        .arg(&encoded)
+        .assert()
+        .success();
+
+    cli()
+        .args(["verify", "--file"])
+        .arg(&encoded)
+        .args(["--key"])
+        .arg(dir.path().join("recipient.fek"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Authenticated complete v2 file"));
+    cli()
+        .args(["verify", "--file"])
+        .arg(&encoded)
+        .arg("--structure-only")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("V2 header structure is valid"));
+}
+
+#[test]
 fn test_v2_feedback_legacy_batch_continues_after_v2_rejection() {
     let dir = tempdir().unwrap();
     cli()

@@ -94,6 +94,12 @@ impl V2Header {
         let parsed = parse_header(bytes)?;
         Ok(parsed.metadata)
     }
+
+    /// Read only the declared, bounded header and inspect its unauthenticated metadata.
+    /// The reader remains positioned at the first encrypted record.
+    pub fn inspect_reader<R: Read>(reader: &mut R) -> Result<Self> {
+        Self::inspect(&read_header(reader)?)
+    }
 }
 
 #[derive(Clone, Debug)]

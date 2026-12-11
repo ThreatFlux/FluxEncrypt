@@ -75,6 +75,55 @@ fn test_v2_feedback_single_writer_fifo_decrypt_to_stdout() {
     run_fifo_decrypt(false);
 }
 
+#[test]
+fn test_v2_feedback_fifo_verify_and_info_keep_first_handle() {
+    use std::process::Command as StdCommand;
+
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    let source = dir.path().join("source.txt");
+    fs::write(&source, "one writer verification").unwrap();
+    let ciphertext = dir.path().join("ciphertext.enc");
+    cli()
+        .args(["stream-encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--input"])
+        .arg(&source)
+        .args(["--output"])
+        .arg(&ciphertext)
+        .assert()
+        .success();
+    let bytes = fs::read(&ciphertext).unwrap();
+    let header_len = fluxencrypt::V2Header::inspect(&bytes).unwrap().header_len;
+
+    let verify_fifo = dir.path().join("verify.fifo");
+    let mut verify = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
+    verify
+        .args(["verify", "--file"])
+        .arg(&verify_fifo)
+        .args(["--key"])
+        .arg(dir.path().join("recipient.fek"));
+    let result = run_one_writer_fifo(verify, &verify_fifo, bytes.clone());
+    assert!(result.status.success(), "{:?}", result);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Authenticated complete v2 file"));
+
+    let structure_fifo = dir.path().join("structure.fifo");
+    let mut structure = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
+    structure
+        .args(["verify", "--file"])
+        .arg(&structure_fifo)
+        .arg("--structure-only");
+    let result = run_one_writer_fifo(structure, &structure_fifo, bytes[..header_len].to_vec());
+    assert!(result.status.success(), "{:?}", result);
+
+    let info_fifo = dir.path().join("info.fifo");
+    let mut info = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
+    info.args(["info", "--file"]).arg(&info_fifo);
+    let result = run_one_writer_fifo_unlinked(info, &info_fifo, bytes[..header_len].to_vec());
+    assert!(result.status.success(), "{:?}", result);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("V2 envelope header"));
+}
+
 #[cfg(unix)]
 fn run_one_writer_fifo(
     command: std::process::Command,

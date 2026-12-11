@@ -5,8 +5,7 @@ use clap::Args;
 use colored::*;
 use fluxencrypt::keys::parsing::{KeyFormat, KeyParser};
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Cursor, Read};
 use std::time::UNIX_EPOCH;
 use zeroize::Zeroizing;
 
@@ -30,30 +29,30 @@ pub fn execute(cmd: InfoCommand) -> CommandResult {
 
     // A v2 file can be arbitrarily large; its bounded header is sufficient
     // for informational inspection. Authentication requires `verify --key`.
-    let mut prefix = [0u8; 4];
     let mut file = fs::File::open(&cmd.file)?;
-    let has_prefix = match file.read_exact(&mut prefix) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
-        Err(error) => return Err(error.into()),
-    };
-    if has_prefix && &prefix == fluxencrypt::v2::ENVELOPE_MAGIC {
-        let metadata = file.metadata()?;
+    let metadata = file.metadata()?;
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        let count = file.read(&mut prefix[prefix_len..])?;
+        if count == 0 {
+            break;
+        }
+        prefix_len += count;
+    }
+    let mut reader = Cursor::new(&prefix[..prefix_len]).chain(file);
+    if prefix_len == 4 && &prefix == fluxencrypt::v2::ENVELOPE_MAGIC {
         display_basic_file_info(&cmd, &metadata);
         if cmd.verbose {
             display_detailed_file_info(&metadata);
         }
-        let mut header_bytes = Vec::new();
-        fs::File::open(&cmd.file)?
-            .take(8 + 256 * 1024)
-            .read_to_end(&mut header_bytes)?;
-        let header = fluxencrypt::V2Header::inspect(&header_bytes)?;
+        let header = fluxencrypt::V2Header::inspect_reader(&mut reader)?;
         println!("V2 envelope header (unauthenticated): {header:?}");
         return Ok(());
     }
 
-    let (metadata, file_data) = read_and_validate_info_file(&cmd)?;
-    let file_data = Zeroizing::new(file_data);
+    let mut file_data = Zeroizing::new(Vec::new());
+    reader.read_to_end(&mut file_data)?;
 
     display_basic_file_info(&cmd, &metadata);
 
@@ -68,18 +67,6 @@ pub fn execute(cmd: InfoCommand) -> CommandResult {
 
     determine_file_type(&file_data, &cmd)?;
     Ok(())
-}
-
-fn read_and_validate_info_file(cmd: &InfoCommand) -> anyhow::Result<(fs::Metadata, Vec<u8>)> {
-    if !Path::new(&cmd.file).exists() {
-        return Err(anyhow::anyhow!("File '{}' does not exist", cmd.file));
-    }
-
-    let metadata = fs::metadata(&cmd.file)?;
-    let file_data =
-        fs::read(&cmd.file).map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
-
-    Ok((metadata, file_data))
 }
 
 fn display_basic_file_info(cmd: &InfoCommand, metadata: &fs::Metadata) {

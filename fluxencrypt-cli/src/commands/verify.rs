@@ -1,12 +1,12 @@
 //! Verify command implementation.
 
 use crate::commands::CommandResult;
+use base64::Engine as _;
 use clap::Args;
 use colored::*;
 use fluxencrypt::{cryptum, keys::parsing::KeyParser};
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Cursor, Read};
 use std::time::Instant;
 
 #[derive(Args)]
@@ -30,15 +30,24 @@ pub struct VerifyCommand {
 
 pub fn execute(cmd: VerifyCommand) -> CommandResult {
     let mut file = fs::File::open(&cmd.file)?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)?;
-    if &magic == fluxencrypt::v2::ENVELOPE_MAGIC {
-        return verify_v2(cmd);
+    let mut prefix = [0u8; 5];
+    file.read_exact(&mut prefix)?;
+    let reader = Cursor::new(prefix).chain(file);
+    if &prefix[..4] == fluxencrypt::v2::ENVELOPE_MAGIC {
+        return verify_v2(cmd, reader);
+    }
+    if &prefix == b"RlhFM" {
+        let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
+        if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
+            anyhow::bail!("Invalid v2 envelope magic");
+        }
+        return verify_v2(cmd, decoded.as_slice());
     }
     println!("{} Starting file verification...", "🔍".blue().bold());
 
     let start_time = Instant::now();
-    let (file_size, encrypted_data) = read_and_validate_file(&cmd)?;
+    let (file_size, encrypted_data) = read_and_validate_file(&cmd, reader)?;
 
     let _structure_valid = perform_structure_verification(&encrypted_data, cmd.verbose)?;
 
@@ -57,12 +66,9 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
     Ok(())
 }
 
-fn verify_v2(cmd: VerifyCommand) -> CommandResult {
+fn verify_v2(cmd: VerifyCommand, mut reader: impl Read) -> CommandResult {
     if cmd.structure_only {
-        let file = fs::File::open(&cmd.file)?;
-        let mut prefix = Vec::new();
-        file.take(1024 * 1024).read_to_end(&mut prefix)?;
-        fluxencrypt::V2Header::inspect(&prefix)?;
+        fluxencrypt::V2Header::inspect_reader(&mut reader)?;
         println!("V2 header structure is valid; content authentication was not checked");
         return Ok(());
     }
@@ -71,11 +77,7 @@ fn verify_v2(cmd: VerifyCommand) -> CommandResult {
     })?;
     let key = crate::commands::v2::private_key(Some(path))?
         .ok_or_else(|| anyhow::anyhow!("Expected a v2 private key bundle"))?;
-    let bytes = fluxencrypt::V2Cipher::default().decrypt_stream(
-        &key,
-        fs::File::open(&cmd.file)?,
-        std::io::sink(),
-    )?;
+    let bytes = fluxencrypt::V2Cipher::default().decrypt_stream(&key, reader, std::io::sink())?;
     println!("Authenticated complete v2 file: {bytes} plaintext bytes");
     Ok(())
 }
@@ -272,13 +274,13 @@ fn display_verification_results(
     }
 }
 
-fn read_and_validate_file(cmd: &VerifyCommand) -> anyhow::Result<(u64, Vec<u8>)> {
-    if !Path::new(&cmd.file).exists() {
-        return Err(anyhow::anyhow!("File '{}' does not exist", cmd.file));
-    }
-
-    let metadata = fs::metadata(&cmd.file)?;
-    let file_size = metadata.len();
+fn read_and_validate_file(
+    cmd: &VerifyCommand,
+    mut reader: impl Read,
+) -> anyhow::Result<(u64, Vec<u8>)> {
+    let mut encrypted_data = Vec::new();
+    reader.read_to_end(&mut encrypted_data)?;
+    let file_size = encrypted_data.len() as u64;
 
     if cmd.verbose {
         println!("{} File: {}", "📁".blue(), cmd.file.cyan());
@@ -286,9 +288,6 @@ fn read_and_validate_file(cmd: &VerifyCommand) -> anyhow::Result<(u64, Vec<u8>)>
     }
 
     println!("{} Reading encrypted file...", "📖".yellow());
-    let encrypted_data =
-        fs::read(&cmd.file).map_err(|e| anyhow::anyhow!("Failed to read file: {}", e))?;
-
     if encrypted_data.is_empty() {
         println!("{} File is empty", "⚠".yellow());
         return Err(anyhow::anyhow!("File is empty"));

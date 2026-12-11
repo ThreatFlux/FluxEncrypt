@@ -206,7 +206,7 @@ pub fn execute(cmd: DecryptCommand) -> CommandResult {
     }
 }
 
-fn read_v2_encoded_input(reader: impl Read) -> anyhow::Result<String> {
+pub(super) fn read_v2_encoded_input(reader: impl Read) -> anyhow::Result<String> {
     let wire_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES;
     let encoded_limit = wire_limit.div_ceil(3) * 4;
     let mut encoded = Vec::new();
