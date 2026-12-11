@@ -124,6 +124,48 @@ fn test_v2_feedback_fifo_verify_and_info_keep_first_handle() {
     assert!(String::from_utf8_lossy(&result.stdout).contains("V2 envelope header"));
 }
 
+#[test]
+fn test_v2_encoded_header_fifo_structure_returns_while_writer_is_open() {
+    use base64::Engine as _;
+    use std::process::Command as StdCommand;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    v2_keys(dir.path());
+    let ciphertext = dir.path().join("ciphertext.b64");
+    cli()
+        .args(["encrypt", "--key"])
+        .arg(dir.path().join("recipient.pub"))
+        .args(["--data", "authenticated content", "--output"])
+        .arg(&ciphertext)
+        .assert()
+        .success();
+    let encoded = fs::read_to_string(&ciphertext).unwrap();
+    let encoded = encoded.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let header_len = fluxencrypt::V2Header::inspect(&decoded).unwrap().header_len;
+    let encoded_header_len = header_len.div_ceil(3) * 4;
+    let fifo = dir.path().join("encoded-header.fifo");
+    let mut verify = StdCommand::new(assert_cmd::cargo::cargo_bin!("fluxencrypt-cli"));
+    verify
+        .args(["verify", "--file"])
+        .arg(&fifo)
+        .arg("--structure-only");
+    let payload = format!("\n \t\u{a0}{}", &encoded[..encoded_header_len]).into_bytes();
+    let output = run_one_writer_fifo_with_timeout(
+        verify,
+        &fifo,
+        payload,
+        Duration::from_secs(5),
+        false,
+        true,
+    );
+    assert!(output.status.success(), "{:?}", output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("V2 header structure is valid"));
+}
+
 #[cfg(unix)]
 fn run_one_writer_fifo(
     command: std::process::Command,
@@ -135,6 +177,7 @@ fn run_one_writer_fifo(
         fifo,
         payload,
         std::time::Duration::from_secs(5),
+        false,
         false,
     )
 }
@@ -151,6 +194,7 @@ fn run_one_writer_fifo_unlinked(
         payload,
         std::time::Duration::from_secs(5),
         true,
+        false,
     )
 }
 
@@ -161,6 +205,7 @@ fn run_one_writer_fifo_with_timeout(
     payload: Vec<u8>,
     timeout: std::time::Duration,
     unlink_after_open: bool,
+    hold_writer_open: bool,
 ) -> std::process::Output {
     use std::process::{Command as StdCommand, Stdio};
     use std::thread;
@@ -180,10 +225,18 @@ fn run_one_writer_fifo_with_timeout(
         .spawn()
         .unwrap();
     let fifo_path = fifo.to_path_buf();
+    let (release_writer, writer_released) = std::sync::mpsc::channel();
     // A nonblocking writer can stop at the deadline even if the child exits
     // before ever opening its FIFO reader.
-    let writer =
-        thread::spawn(move || write_fifo_payload(fifo_path, payload, deadline, unlink_after_open));
+    let writer = thread::spawn(move || {
+        write_fifo_payload(
+            fifo_path,
+            payload,
+            deadline,
+            unlink_after_open,
+            hold_writer_open.then_some(writer_released),
+        )
+    });
 
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -192,11 +245,13 @@ fn run_one_writer_fifo_with_timeout(
         if Instant::now() >= deadline {
             child.kill().unwrap();
             let _ = child.wait();
+            let _ = release_writer.send(());
             let _ = writer.join().unwrap();
             panic!("single-writer FIFO command timed out");
         }
         thread::sleep(Duration::from_millis(10));
     }
+    let _ = release_writer.send(());
     let output = child.wait_with_output().unwrap();
     let writer_result = writer.join().unwrap();
     if output.status.success() {
@@ -211,6 +266,7 @@ fn write_fifo_payload(
     payload: Vec<u8>,
     deadline: std::time::Instant,
     unlink_after_open: bool,
+    hold_open_until_child_exit: Option<std::sync::mpsc::Receiver<()>>,
 ) -> std::io::Result<()> {
     use std::io;
     use std::os::unix::fs::OpenOptionsExt;
@@ -233,7 +289,13 @@ fn write_fifo_payload(
                 if unlink_after_open {
                     fs::remove_file(&fifo_path)?;
                 }
-                return write_pipe_payload(&mut pipe, &payload, deadline);
+                write_pipe_payload(&mut pipe, &payload, deadline)?;
+                if let Some(release) = hold_open_until_child_exit {
+                    release
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+                }
+                return Ok(());
             }
             Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
                 thread::sleep(Duration::from_millis(10));
@@ -443,6 +505,7 @@ fn test_v2_feedback_fifo_writer_cleanup_when_child_exits_before_open() {
         &fifo,
         b"unused ciphertext".to_vec(),
         Duration::from_millis(250),
+        false,
         false,
     );
     assert!(!output.status.success());

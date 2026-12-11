@@ -34,11 +34,33 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
     let is_raw_v2 = prefix.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC);
     let is_encoded_v2 =
         std::str::from_utf8(&prefix).is_ok_and(|text| text.trim_start().starts_with("RlhFM"));
-    let reader = Cursor::new(prefix).chain(file);
     if is_raw_v2 {
-        return verify_v2(cmd, reader);
+        return verify_v2(cmd, Cursor::new(prefix).chain(file));
     }
     if is_encoded_v2 {
+        if cmd.structure_only {
+            // The prefix scanner has already counted these leading UTF-8
+            // whitespace bytes against the encoded input limit. Decode only
+            // enough for the bounded header, like the raw v2 path, so a FIFO
+            // writer need not close after sending a complete header.
+            let text = std::str::from_utf8(&prefix)?;
+            let trimmed = text.trim_start().as_bytes();
+            let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
+            let metadata = file.get_ref().metadata()?;
+            if metadata.is_file() && metadata.len() > encoded_limit as u64 {
+                anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+            }
+            let consumed_whitespace = prefix.len() - trimmed.len();
+            let encoded = Cursor::new(trimmed)
+                .chain(file)
+                .take((encoded_limit - consumed_whitespace) as u64);
+            let decoded = base64::read::DecoderReader::new(
+                encoded,
+                &base64::engine::general_purpose::STANDARD,
+            );
+            return verify_v2(cmd, decoded);
+        }
+        let reader = Cursor::new(prefix).chain(file);
         let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
         let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
         if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
@@ -49,6 +71,7 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
     println!("{} Starting file verification...", "🔍".blue().bold());
 
     let start_time = Instant::now();
+    let reader = Cursor::new(prefix).chain(file);
     let (file_size, encrypted_data) = read_and_validate_file(&cmd, reader)?;
 
     let _structure_valid = perform_structure_verification(&encrypted_data, cmd.verbose)?;
