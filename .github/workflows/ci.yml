@@ -120,7 +120,7 @@ jobs:
         toolchain: 1.100.1
         components: llvm-tools-preview
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6  # v2.90.16
+      uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
       with:
         tool: cargo-llvm-cov@0.9.4
     - name: Generate code coverage
@@ -375,7 +375,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
       with:
         toolchain: 1.100.1
-    - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6  # v2.90.16
+    - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347  # v2.90.17
       with:
         tool: cargo-hack@0.6.47
     - run: cargo hack check --locked --workspace --feature-powerset --all-targets
