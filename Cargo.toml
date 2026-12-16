@@ -22,7 +22,7 @@ rust-version = "1.97.1"
 # Core cryptography
 ring = "0.17.14"
 # Private RSA operations use AWS-LC; rsa remains for public/key-format compatibility.
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 # Current stable RSA retains public/key-format compatibility. Its required
 # PKCS#8/digest/RNG traits are accessed through reexports, not redundant legacy
 # direct dependencies. Private RSA operations use the AWS-LC backend above.
