@@ -29,8 +29,8 @@ aws-lc-rs = "1.19.0"
 rsa = { version = "0.10.0", features = ["pkcs5", "getrandom"] }
 getrandom = "0.4.4"
 zeroize = { version = "1.9.2", features = ["derive"] }
-hpke = { version = "=0.15.2", default-features = false, features = ["aes", "alloc", "mlkem", "nistp", "getrandom"] }
-ml-kem = "=0.3.7"
+hpke = { version = "=0.15.3", default-features = false, features = ["aes", "alloc", "mlkem", "nistp", "getrandom"] }
+ml-kem = "=0.3.8"
 hybrid-array = "0.4.13"
 rand_core = "0.10.1"
 rand_chacha = "0.10.0"
