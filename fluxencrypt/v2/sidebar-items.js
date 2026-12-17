@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ENVELOPE_MAGIC","KEY_BUNDLE_MAGIC","MAX_BLOB_BYTES","MAX_BLOB_CIPHERTEXT_BYTES"],"enum":["RecipientSuite"],"struct":["RecipientKeyPair","RecipientPrivateKey","RecipientPublicKey","V2Cipher","V2Header"]};
