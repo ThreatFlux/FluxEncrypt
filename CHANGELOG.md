@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0]
+
+This feature release adds a way to check private key storage requirements
+before exporting a key. The SDK, async crate and CLI move together to 0.10.0.
+The default recipient suite and key and envelope formats are unchanged.
+
+If you upgrade from a version before 0.8.0 and exchange raw RSA keys with
+the SDK, update your direct `rsa` dependency to 0.10. The key type change
+first shipped in [v0.8.0](https://github.com/ThreatFlux/FluxEncrypt/releases/tag/v0.8.0).
+
+### Added
+
+- `RecipientPrivateKey::encoded_len()` reports the binary FXK2 bundle length
+  without copying private material. Tests compare it with the serialized
+  size for all seven recipient suites.
+- The Windows recovery test stores a disposable P-384 + ML-KEM-1024 bundle
+  in Credential Manager, reopens it and decrypts a test message within the
+  same logon session. Use binary secret storage for the 1,740-byte bundle.
+  Encoding it as Base64 and then UTF-16 exceeds the 2,560-byte limit.
+
+### Changed
+
+- Updated AWS-LC, HPKE, ML-KEM, rand_chacha, Tokio and libc dependencies.
+  The new Windows keyring dependencies are used only by tests.
+- Refreshed the pinned CI, code scanning and release actions.
+
+## [0.8.0] - 2026-11-12
+
 ### Changed
 
 - Upgrade RustCrypto RSA to 0.10 and AWS-LC to 1.19. The `PrivateKey::new`,
@@ -16,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   formats stay compatible. Private decryption continues to use AWS-LC.
 - Use the current operating-system RNG and PKCS#8 encoding APIs, and extend
   the private-operation guard to cover RSA 0.10 method names.
+
+## [0.7.10] - 2026-10-21
 
 ### Fixed
 - `release.yml` writes the Windows archive's `.sha256` file with an LF line
