@@ -195,12 +195,17 @@ impl RecipientPrivateKey {
         &self.public
     }
 
+    /// Size in bytes of the binary FXK2 bundle, without exporting secret data.
+    /// Check this against the binary store's byte limit before export. Text
+    /// encodings such as Base64 and UTF-16 require additional space.
+    pub fn encoded_len(&self) -> usize {
+        4 + 1 + 2 + 32 + 2 + self.public.material.len() + 2 + self.secret.len()
+    }
+
     /// Export a versioned private key bundle. The returned bytes are secret;
     /// callers should zeroize them after use. Prefer `to_bytes_zeroizing`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            4 + 1 + 2 + 32 + 2 + self.public.material.len() + 2 + self.secret.len(),
-        );
+        let mut out = Vec::with_capacity(self.encoded_len());
         out.extend_from_slice(KEY_BUNDLE_MAGIC);
         out.push(PRIVATE_KIND);
         out.extend_from_slice(&self.public.suite.id().to_be_bytes());
@@ -213,6 +218,8 @@ impl RecipientPrivateKey {
     }
 
     /// Export a private key bundle that wipes its buffer when dropped.
+    /// Store these unencrypted bytes with a binary secret API. To recover,
+    /// pass the original bytes to [`Self::from_bytes`].
     pub fn to_bytes_zeroizing(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(self.to_bytes())
     }
