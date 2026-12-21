@@ -42,8 +42,10 @@ fn every_suite_roundtrips_versioned_public_and_private_bundles() {
         let pair = RecipientKeyPair::generate(suite).expect("generate selected recipient suite");
         let public = RecipientPublicKey::from_bytes(&pair.public_key().to_bytes())
             .expect("import exact public bundle");
-        let private = RecipientPrivateKey::from_bytes(&pair.private_key().to_bytes())
-            .expect("import exact private bundle");
+        let bundle = pair.private_key().to_bytes_zeroizing();
+        assert_eq!(pair.private_key().encoded_len(), bundle.len());
+        let private =
+            RecipientPrivateKey::from_bytes(&bundle).expect("import exact private bundle");
 
         assert_eq!(public.suite(), suite);
         assert_eq!(private.suite(), suite);
@@ -52,6 +54,19 @@ fn every_suite_roundtrips_versioned_public_and_private_bundles() {
         assert_eq!(public.to_bytes()[..4], *b"FXK2");
         assert!(format!("{private:?}").contains("[REDACTED]"));
     }
+}
+
+#[test]
+fn hybrid_p384_fits_a_windows_credential_as_binary() {
+    // CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes. Model the text expansion
+    // without producing another copy of the secret.
+    const LIMIT: usize = 5 * 512;
+    let pair = RecipientKeyPair::generate(RecipientSuite::HybridP384MlKem1024).unwrap();
+    let bytes = pair.private_key().encoded_len();
+    let base64_chars = base64::encoded_len(bytes, true).unwrap();
+    assert_eq!(bytes, 1740);
+    assert!(bytes <= LIMIT);
+    assert!(base64_chars * size_of::<u16>() > LIMIT);
 }
 
 #[test]

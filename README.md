@@ -87,6 +87,19 @@ let decrypted = cipher.decrypt_blob(keypair.private_key(), &ciphertext)?;
 assert_eq!(plaintext, &decrypted[..]);
 ```
 
+### Storing v2 private keys
+
+Check `private_key.encoded_len()` against your secret store's binary byte limit.
+Use `to_bytes_zeroizing()` to export the unencrypted bundle and
+`RecipientPrivateKey::from_bytes` to import it. Protect the bytes as a secret.
+
+On Windows, use the keyring's binary `set_secret` and `get_secret` methods.
+A P-384 + ML-KEM-1024 bundle takes 1,740 bytes. Encoding it as Base64 and
+then UTF-16 takes 4,640 bytes, exceeding the
+[2,560-byte credential limit](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw).
+See the [Windows recovery test](fluxencrypt/tests/v2_windows_credentials.rs)
+for a session-only example.
+
 ### File Encryption
 
 ```rust

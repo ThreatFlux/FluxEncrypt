@@ -211,6 +211,11 @@ jobs:
       run: cargo build --locked --target x86_64-pc-windows-gnu --workspace --all-features
     - name: Run Windows GNU executable
       run: ./target/x86_64-pc-windows-gnu/debug/fluxencrypt-cli.exe --version
+    - name: Recover a hybrid private bundle from Windows Credential Manager
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --test v2_windows_credentials hybrid_p384_binary_credential_recovery -- --ignored --exact 2>&1 | tee credential-test.log
+        grep -Fq 'test hybrid_p384_binary_credential_recovery ... ok' credential-test.log
     - name: Verify private key ACL on Windows
       run: |
         set -euo pipefail
