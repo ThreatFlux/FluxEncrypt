@@ -7,30 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- Upgrade RustCrypto RSA to 0.10 and AWS-LC to 1.19. The `PrivateKey::new`,
-  `PublicKey::new` and `inner()` accessors now use RSA 0.10 key types; callers
-  that exchange underlying RSA keys must upgrade their direct `rsa` dependency.
-  Key encoding, minimal big-endian integer exports and RSA-OAEP SHA-512 wire
-  formats stay compatible. Private decryption continues to use AWS-LC.
-- Use the current operating-system RNG and PKCS#8 encoding APIs, and extend
-  the private-operation guard to cover RSA 0.10 method names.
-
-### Fixed
-- `release.yml` writes the Windows archive's `.sha256` file with an LF line
-  ending, like the Unix archives' files. Every
-  `fluxencrypt-cli-windows-amd64.zip.sha256` asset published so far (0.7.7 to
-  0.7.9) ends in CRLF, so `shasum -a 256 -c` and macOS `sha256sum -c` report
-  the archive as missing; check one with
-  `tr -d '\r' < fluxencrypt-cli-windows-amd64.zip.sha256 | shasum -a 256 -c`
-  (the hash itself is correct).
-
 ## [0.10.0]
 
 This feature release adds a way to check private key storage requirements
 before exporting a key. The SDK, async crate and CLI move together to 0.10.0.
 The default recipient suite and key and envelope formats are unchanged.
+
+If you upgrade from a version before 0.8.0 and exchange raw RSA keys with
+the SDK, update your direct `rsa` dependency to 0.10. The key type change
+first shipped in [v0.8.0](https://github.com/ThreatFlux/FluxEncrypt/releases/tag/v0.8.0).
 
 ### Added
 
@@ -47,6 +32,29 @@ The default recipient suite and key and envelope formats are unchanged.
 - Updated AWS-LC, HPKE, ML-KEM, rand_chacha, Tokio and libc dependencies.
   The new Windows keyring dependencies are used only by tests.
 - Refreshed the pinned CI, code scanning and release actions.
+
+## [0.8.0] - 2026-11-12
+
+### Changed
+
+- Upgrade RustCrypto RSA to 0.10 and AWS-LC to 1.19. The `PrivateKey::new`,
+  `PublicKey::new` and `inner()` accessors now use RSA 0.10 key types; callers
+  that exchange underlying RSA keys must upgrade their direct `rsa` dependency.
+  Key encoding, minimal big-endian integer exports and RSA-OAEP SHA-512 wire
+  formats stay compatible. Private decryption continues to use AWS-LC.
+- Use the current operating-system RNG and PKCS#8 encoding APIs, and extend
+  the private-operation guard to cover RSA 0.10 method names.
+
+## [0.7.10] - 2026-10-21
+
+### Fixed
+- `release.yml` writes the Windows archive's `.sha256` file with an LF line
+  ending, like the Unix archives' files. Every
+  `fluxencrypt-cli-windows-amd64.zip.sha256` asset published so far (0.7.7 to
+  0.7.9) ends in CRLF, so `shasum -a 256 -c` and macOS `sha256sum -c` report
+  the archive as missing; check one with
+  `tr -d '\r' < fluxencrypt-cli-windows-amd64.zip.sha256 | shasum -a 256 -c`
+  (the hash itself is correct).
 
 ## [0.7.9] - 2026-10-06
 
