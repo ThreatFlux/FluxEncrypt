@@ -58,7 +58,7 @@ windows-native-keyring-store = { version = "1.1.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.192"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
