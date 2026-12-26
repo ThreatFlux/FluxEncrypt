@@ -3,7 +3,8 @@ multi-ecosystem-groups:
   nightly-dependencies:
     schedule:
       interval: cron
-      cronjob: "0 6 * * *"
+      # Mondays, so releases are out before the crates that use this one update on Fridays.
+      cronjob: "0 6 * * 1"
       timezone: UTC
     commit-message:
       prefix: "chore(deps)"
