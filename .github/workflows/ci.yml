@@ -120,7 +120,7 @@ jobs:
         toolchain: 1.100.1
         components: llvm-tools-preview
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b  # v2.91.7
+      uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87  # v2.91.8
       with:
         tool: cargo-llvm-cov@0.9.4
     - name: Generate code coverage
@@ -135,7 +135,7 @@ jobs:
         path: lcov.info
         if-no-files-found: error
     - name: Upload coverage reports to Codecov
-      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+      uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
       with:
         use_oidc: true
         slug: ThreatFlux/FluxEncrypt
@@ -380,7 +380,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
       with:
         toolchain: 1.100.1
-    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b  # v2.91.7
+    - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87  # v2.91.8
       with:
         tool: cargo-hack@0.6.47
     - run: cargo hack check --locked --workspace --feature-powerset --all-targets
