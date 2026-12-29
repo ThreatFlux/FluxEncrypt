@@ -116,8 +116,18 @@ jobs:
     - name: Install cargo-outdated
       run: cargo install cargo-outdated --version 0.20.0 --locked
 
+    # A newer crate release is maintenance news, not a security finding, so it
+    # warns here. The dependency audits are the steps that must block. Exit code
+    # 2 marks outdated crates; any other failure of the command still fails.
     - name: Check for outdated dependencies
-      run: cargo outdated --workspace --depth 1 --exit-code 1
+      run: |
+        status=0
+        cargo outdated --workspace --depth 1 --exit-code 2 || status=$?
+        case "$status" in
+          0) ;;
+          2) echo "::warning::Some direct dependencies have newer releases. See the table in this step's log." ;;
+          *) exit "$status" ;;
+        esac
 
   secrets_scan:
     permissions:
