@@ -44,7 +44,7 @@ msrv:
 	cargo +$(MSRV) check --locked --workspace --all-features --all-targets
 security:
 	python3 scripts/check-rsa-scope.py
-	cargo audit --ignore RUSTSEC-2023-0071
+	cargo audit
 	cargo deny check
 workflow-check:
 	python3 scripts/check-action-pins.py
