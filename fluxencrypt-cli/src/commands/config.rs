@@ -9,7 +9,7 @@ use colored::*;
 use fluxencrypt::stream::would_replace;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -180,11 +180,14 @@ impl Settings {
         let mut files: Vec<_> = self.file.iter().cloned().collect();
         files.extend(stored.into_iter().flatten().map(PathBuf::from));
         let values = variables.iter().filter_map(std::env::var_os);
-        // A variable can also hold the key itself
-        files.extend(values.map(PathBuf::from).filter(|value| value.exists()));
+        files.extend(values.map(PathBuf::from).filter(|value| {
+            // A variable can also hold the key itself, which is no file name
+            let error = value.try_exists().err();
+            error.is_none_or(|error| error.kind() != ErrorKind::InvalidFilename)
+        }));
         files.extend(keys.into_iter().map(PathBuf::from));
-        // Keep a file that cannot be examined
-        files.retain(|file| file.try_exists().unwrap_or(true));
+        // They stay on the list even if they do not seem to exist: creating a folder can
+        // make a path such as `new/../key.pem` lead to a file.
         files
     }
 

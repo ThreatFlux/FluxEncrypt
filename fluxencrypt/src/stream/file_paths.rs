@@ -15,13 +15,17 @@ use std::path::{Component, Path, PathBuf};
 /// not possible to tell whether both are the same file.
 pub fn would_replace(output: &Path, file: &Path) -> Result<bool> {
     let [output, file] = [resolve_file(output)?.path, resolve_file(file)?.path];
+    let identity = file_identity(&file);
+    if is_missing(&identity) {
+        return Ok(false);
+    }
     if path_key(&output) == path_key(&file) {
         return Ok(true);
     }
     let Some(output) = file_identity(&output)? else {
         return Ok(false);
     };
-    Ok(file_identity(&file)?.is_some_and(|file| file == output))
+    Ok(identity?.is_some_and(|file| file == output))
 }
 
 /// Refuse an output that would replace the input before all of it was read
@@ -57,8 +61,12 @@ impl FilesInUse {
         };
         for file in files {
             let path = resolve_file(file.as_ref())?.path;
+            let identity = file_identity(&path);
+            if is_missing(&identity) {
+                continue;
+            }
             in_use.paths.insert(path_key(&path));
-            match file_identity(&path) {
+            match identity {
                 Ok(identity) => in_use.identities.extend(identity),
                 Err(error) => in_use.unknown = Some((path, error)),
             }
@@ -176,6 +184,11 @@ fn file_identity(_path: &Path) -> std::io::Result<Option<FileIdentity>> {
     Ok(None)
 }
 
+/// Whether there is no such file, on a system that can tell
+fn is_missing(identity: &std::io::Result<Option<FileIdentity>>) -> bool {
+    cfg!(any(unix, windows)) && matches!(identity, Ok(None))
+}
+
 #[cfg(any(unix, windows))]
 fn existing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
@@ -225,7 +238,8 @@ mod tests {
             assert!(!would_replace(&path(output), &path("missing")).unwrap());
             assert!(!would_replace(&path("missing"), &path(output)).unwrap());
         }
-        assert!(would_replace(&path("missing"), &path("new/../missing")).unwrap());
+        // There is nothing to replace yet
+        assert!(!would_replace(&path("missing"), &path("new/../missing")).unwrap());
     }
 
     #[test]

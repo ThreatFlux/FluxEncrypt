@@ -281,6 +281,69 @@ fn encrypt_does_not_replace_the_key_of_a_recipient() {
     assert_eq!(fs::read(sandbox.path("other.pub")).unwrap(), other);
 }
 
+#[test]
+fn a_key_that_is_stored_with_a_missing_folder_in_its_path_is_not_replaced() {
+    let sandbox = key_in_reach();
+    let detour = "new/../keys/report.enc";
+    let key = fs::read(sandbox.path("keys/report.enc")).unwrap();
+    sandbox.write_settings(r#"{"default_private_key": "new/../keys/report.enc"}"#);
+    let batch = [
+        "--input-dir=in/report.enc",
+        "--output-dir=new/../keys",
+        "--output-pattern={name}",
+        "--flatten",
+    ];
+    let commands: [(&str, &[&str]); 4] = [
+        (
+            "encrypt",
+            &["--input=message", "--output=new/../keys/report.enc"],
+        ),
+        ("encrypt", &["--input=message", "--output=hard/report.enc"]),
+        (
+            "stream-encrypt",
+            &["--input=message", "--output=new/../keys/report.enc"],
+        ),
+        ("batch-encrypt", &batch),
+    ];
+    for (command, arguments) in commands {
+        let run = |mut cli: assert_cmd::Command| {
+            cli.args([command, "--key", "legacy.pub"])
+                .args(arguments)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("key or configuration file"));
+        };
+        run(sandbox.configured());
+        let mut from_environment = sandbox.unconfigured();
+        from_environment.env("FLUXENCRYPT_PRIVATE_KEY", detour);
+        run(from_environment);
+    }
+    assert!(!sandbox.path("new").exists());
+    assert_eq!(fs::read(sandbox.path("keys/report.enc")).unwrap(), key);
+}
+
+#[test]
+fn an_unused_key_does_not_stop_other_outputs() {
+    let sandbox = key_in_reach();
+    // The variable can hold the key itself, and a stored key can be missing
+    let key = fs::read_to_string(sandbox.path("keys/report.enc")).unwrap();
+    sandbox.write_settings(r#"{"default_private_key": "missing.pem"}"#);
+    fs::write(sandbox.path("output"), "old").unwrap();
+    for (value, output) in [
+        (key.replace('\n', ""), "output"),
+        (key, "output"),
+        ("x".into(), "missing.pem"),
+    ] {
+        sandbox
+            .configured()
+            .env("FLUXENCRYPT_PRIVATE_KEY", value)
+            .args(["encrypt", "--key", "legacy.pub"])
+            .args(["--input", "message", "--output", output])
+            .assert()
+            .success();
+    }
+}
+
 // A file can be writable although nobody may read it.
 #[cfg(unix)]
 #[test]
