@@ -32,7 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs the same check on its own.
 - The batch and stream commands and `verify` read legacy RSA keys from
   `keygen --legacy-rsa --base64`, and `info` recognises them. Only `encrypt` and
-  `decrypt` did. `decrypt` also reads DER private keys, like the other commands.
+  `decrypt` did. All of them take a key in PEM or DER, or in base64 of either;
+  `decrypt` did not read DER private keys. `info --show-raw` shows a binary public
+  key in base64.
 - Encryption and decryption refuse an output that would replace the configuration
   file or a key file that the settings, the environment or the command line name.
   `fluxencrypt::stream::would_replace` makes the comparison.

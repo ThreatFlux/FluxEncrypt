@@ -6,8 +6,9 @@ use predicates::prelude::*;
 use std::fs;
 
 /// A sandbox with a file in `in`, and names for the same key pair in PEM, in the
-/// form that `keygen --base64` writes, in that form with a line end, and in DER.
-fn key_forms(sandbox: &Sandbox) -> [&'static str; 4] {
+/// form that `keygen --base64` writes, in that form with a line end, in DER, and in
+/// base64 of DER.
+fn key_forms(sandbox: &Sandbox) -> [&'static str; 5] {
     fs::create_dir(sandbox.path("in")).unwrap();
     fs::write(sandbox.path("in/report"), "message").unwrap();
     sandbox
@@ -25,9 +26,10 @@ fn key_forms(sandbox: &Sandbox) -> [&'static str; 4] {
         };
         write("plain", pem.as_bytes());
         write("line", format!("{encoded}\r\n").as_bytes());
-        write("der", &STANDARD.decode(body).unwrap());
+        write("der", &STANDARD.decode(&body).unwrap());
+        write("base64-der", body.as_bytes());
     }
-    ["plain", "base64", "line", "der"]
+    ["plain", "base64", "line", "der", "base64-der"]
 }
 
 /// Assert that a file from a stream or batch command opens with the PEM form of the key.
@@ -112,16 +114,38 @@ fn single_file_commands_read_every_form_of_a_legacy_key() {
             .args(["verify", "--file", &encrypted, "--key", &private])
             .assert()
             .success();
-        for (key, kind) in [
-            (format!("{form}.pub"), "Public Key"),
-            (private, "Private Key"),
-        ] {
-            sandbox
-                .unconfigured()
-                .args(["info", "--file", &key])
-                .assert()
-                .success()
-                .stdout(predicate::str::contains(kind));
+    }
+}
+
+#[test]
+fn info_recognises_every_form_of_a_legacy_key() {
+    let sandbox = Sandbox::new();
+    for form in key_forms(&sandbox) {
+        let output = sandbox
+            .unconfigured()
+            .args(["info", "--file", &format!("{form}.pub"), "--show-raw"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Public Key"));
+        let output = String::from_utf8_lossy(&output.get_output().stdout).replace('\n', "");
+        assert!(output.contains(&sandbox.read("base64-der.pub")), "{form}");
+        // A part of the key as it stands in the file, and the lines of its PEM form
+        let private = format!("{form}.pem");
+        let file = fs::read(sandbox.path(&private)).unwrap();
+        let pem = sandbox.read("plain.pem");
+        let secrets = [
+            String::from_utf8_lossy(&file[file.len() / 2..][..24]).into_owned(),
+            pem.lines().nth(3).unwrap().to_string(),
+        ];
+        let output = sandbox
+            .unconfigured()
+            .args(["info", "--file", &private, "--show-raw", "--verbose"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Private Key"));
+        let output = String::from_utf8_lossy(&output.get_output().stdout).into_owned();
+        for secret in secrets {
+            assert!(!output.contains(&secret), "{form}");
         }
     }
 }
