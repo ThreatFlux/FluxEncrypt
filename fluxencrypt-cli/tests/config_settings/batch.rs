@@ -104,6 +104,34 @@ fn stored_output_dir_does_not_let_a_legacy_batch_replace_its_input() {
     assert_eq!(fs::read(sandbox.path("in/report")).unwrap(), b"message");
 }
 
+#[test]
+fn a_legacy_batch_does_not_replace_a_v2_file_that_it_skips() {
+    let sandbox = Sandbox::new();
+    sandbox.legacy_keygen("legacy");
+    sandbox.keygen("modern");
+    fs::write(sandbox.path("message"), b"message").unwrap();
+    fs::create_dir_all(sandbox.path("in/sub")).unwrap();
+    for (key, output) in [("modern.pub", "in/a"), ("legacy.pub", "in/sub/a")] {
+        sandbox
+            .unconfigured()
+            .args(["stream-encrypt", "--key", key])
+            .args(["--input", "message", "--output", output])
+            .assert()
+            .success();
+    }
+    let v2_file = fs::read(sandbox.path("in/a")).unwrap();
+
+    sandbox
+        .unconfigured()
+        .args(["batch-decrypt", "--key", "legacy.pem", "--input-dir", "in"])
+        .args(["--output-dir", "in", "--output-pattern", "{name}"])
+        .args(["--recursive", "--flatten", "--continue-on-error"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("overlaps an input"));
+    assert_eq!(fs::read(sandbox.path("in/a")).unwrap(), v2_file);
+}
+
 /// The key that must win, and the ones named by the variable and the flag.
 const KEY_CHOICES: [(&str, Option<&str>, Option<&str>); 3] = [
     ("stored", None, None),
@@ -192,7 +220,8 @@ fn environment_keys_win_over_stored_keys_for_stream_commands() {
     }
 }
 
-/// One readable and one corrupt ciphertext, for each key format.
+/// One readable and two corrupt ciphertexts. A batch that stops early misses one of
+/// the corrupt ones, whatever the order of the files.
 fn mixed_batch(sandbox: &Sandbox, public_key: &str) {
     fs::create_dir(sandbox.path("in")).unwrap();
     fs::write(sandbox.path("input"), b"message").unwrap();
@@ -204,7 +233,8 @@ fn mixed_batch(sandbox: &Sandbox, public_key: &str) {
         .success();
     let mut corrupt = fs::read(sandbox.path("in/good.enc")).unwrap();
     *corrupt.last_mut().unwrap() ^= 1;
-    fs::write(sandbox.path("in/bad.enc"), corrupt).unwrap();
+    fs::write(sandbox.path("in/bad.enc"), &corrupt).unwrap();
+    fs::write(sandbox.path("in/worse.enc"), &corrupt).unwrap();
 }
 
 #[test]
@@ -244,7 +274,13 @@ fn stored_continue_on_error_applies_to_both_key_formats_and_modes() {
                 .args(["--output-dir", &output])
                 .assert()
                 .failure()
-                .stdout(predicate::str::contains("Failed files"));
+                .stdout(predicate::str::contains("bad.enc"))
+                .stdout(predicate::str::contains("worse.enc"));
+            let opened = if legacy { "in/good.enc.enc" } else { "good" };
+            assert_eq!(
+                fs::read(sandbox.path(&output).join(opened)).unwrap(),
+                b"message"
+            );
             sandbox
                 .configured()
                 .args(["batch-decrypt", "--input-dir", "in"])

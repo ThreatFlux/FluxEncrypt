@@ -60,19 +60,24 @@ impl Default for BatchConfig {
     }
 }
 
-/// Add the paths to an I/O error, which names no file on its own. Other errors
-/// keep their kind, so the log names the file for them.
-fn name_failed_file(error: FluxError, input: &Path, output: &Path) -> FluxError {
+/// Add the paths to an error, which names no file on its own. The few kinds that
+/// wrap another library's error cannot take them, so the log names the file.
+fn name_failed_file(mut error: FluxError, input: &Path, output: &Path) -> FluxError {
     let paths = format!("{} -> {}", input.display(), output.display());
-    match error {
+    match &mut error {
         FluxError::IoError { source } => {
-            std::io::Error::new(source.kind(), format!("{paths}: {source}")).into()
+            *source = std::io::Error::new(source.kind(), format!("{paths}: {source}"));
         }
-        other => {
-            log::error!("Failed to process {paths}: {other}");
-            other
-        }
+        FluxError::CryptoError { message }
+        | FluxError::KeyError { message }
+        | FluxError::InvalidInput { message }
+        | FluxError::ConfigError { message }
+        | FluxError::RingError { message }
+        | FluxError::StreamError { message }
+        | FluxError::MemoryError { message } => *message = format!("{paths}: {message}"),
+        other => log::error!("Failed to process {paths}: {other}"),
     }
+    error
 }
 
 /// One path for all spellings of a file, which need not exist yet: links and `..`
@@ -94,6 +99,20 @@ fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
         resolved = resolved.to_string_lossy().to_lowercase().into();
     }
     Ok(resolved)
+}
+
+/// What all names of an existing file share, so that hard links are recognised.
+/// The standard library offers this on Unix only.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 impl BatchProcessor {
@@ -424,6 +443,24 @@ impl BatchProcessor {
         Ok((processed_count, total_bytes, failed_files))
     }
 
+    /// Check that no output of a batch would replace an input or another output
+    ///
+    /// [`encrypt_files`](Self::encrypt_files) and
+    /// [`decrypt_files`](Self::decrypt_files) check the files they are given. Call
+    /// this first with the complete list if you leave some of the files out.
+    ///
+    /// # Errors
+    /// Returns an error that names the first output that overlaps another file.
+    pub fn check_outputs<P: AsRef<Path>>(
+        &self,
+        input_files: &[P],
+        output_dir: P,
+        batch_config: &BatchConfig,
+    ) -> Result<()> {
+        self.plan_file_pairs(input_files, output_dir.as_ref(), batch_config)
+            .map(drop)
+    }
+
     /// Pair each input with its output, refusing a batch in which one file would
     /// replace another.
     fn plan_file_pairs<P: AsRef<Path>>(
@@ -436,11 +473,18 @@ impl BatchProcessor {
             .iter()
             .map(|input| resolve_file(input.as_ref()))
             .collect::<std::io::Result<HashSet<_>>>()?;
+        let mut identities: HashSet<_> = input_files
+            .iter()
+            .filter_map(|input| file_identity(input.as_ref()))
+            .collect();
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
-            if !used.insert(resolve_file(&output_path)?) {
+            let is_new_path = used.insert(resolve_file(&output_path)?);
+            let is_new_file =
+                file_identity(&output_path).is_none_or(|identity| identities.insert(identity));
+            if !(is_new_path && is_new_file) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path overlaps an input or another output: {}",
                     output_path.display()
@@ -583,6 +627,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_a_corrupt_file_is_named_in_the_error() {
+        let directory = tempdir().unwrap();
+        let corrupt = directory.path().join("corrupt.enc");
+        std::fs::write(&corrupt, [0; 64]).unwrap();
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let config = BatchConfig {
+            continue_on_error: false,
+            ..BatchConfig::default()
+        };
+        let output = directory.path().join("out");
+        let error = BatchProcessor::default()
+            .decrypt_files(&[corrupt], output, keys.private_key(), &config, None)
+            .unwrap_err();
+        assert!(!matches!(error, FluxError::IoError { .. }), "{error}");
+        assert!(error.to_string().contains("corrupt.enc"), "{error}");
+    }
+
     /// Assert that both directions refuse the batch and leave `untouched` alone.
     fn assert_batch_refused(
         files: &[PathBuf],
@@ -657,6 +719,11 @@ mod tests {
             let nested_alias = new_folder.join("nested");
             std::os::unix::fs::symlink(&nested, &nested_alias).unwrap();
             assert_batch_refused(&files, &nested_alias.join(".."), &config, &input);
+            // A hard link is the same file under a name of its own.
+            let links = directory.path().join("links");
+            std::fs::create_dir(&links).unwrap();
+            std::fs::hard_link(&input, links.join("report")).unwrap();
+            assert_batch_refused(&files, &links, &config, &input);
         }
     }
 
