@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
+  second prime modulo the first. It returned the first prime.
+
 ## [0.10.0]
 
 This feature release adds a way to check private key storage requirements
