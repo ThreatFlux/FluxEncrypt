@@ -155,10 +155,10 @@ The `EnvSecretProvider`, `HybridCipher`, and `KeyPair` APIs retain the original 
 ```rust
 use fluxencrypt::env::EnvSecretProvider;
 
-// Load keys from environment variables. The names are yours to choose; each
-// value may be PEM, base64, hex, or a path to a key file. A path must contain
-// a slash, such as ./key.pem or /etc/keys/key.pem; a bare key.pem is read as
-// key text.
+// Load keys from environment variables. The names are yours to choose. Each
+// value must be PEM text or a path to a PEM file. A path must contain a slash,
+// such as ./key.pem or /etc/keys/key.pem; a bare key.pem is read as key text.
+// DER keys are not accepted, in any encoding.
 let provider = EnvSecretProvider::new();
 let private_key = provider.get_private_key("FLUX_PRIVATE_KEY")?;
 let public_key = provider.get_public_key("FLUX_PUBLIC_KEY")?;
