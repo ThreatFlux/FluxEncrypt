@@ -221,14 +221,20 @@ fn execute_legacy_decrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
     // Create processor and configuration
     let (processor, batch_config) = create_batch_processor_and_config(options);
 
-    // Check the rejected files too, or an output could replace one of them
+    let (eligible_files, rejected_files) =
+        split_legacy_inputs(input_files, options.continue_on_error)?;
+
+    // No output may replace a rejected file, which the processor never sees
+    let rejected_paths: Vec<_> = rejected_files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
     processor.check_outputs(
-        &input_files,
+        &eligible_files,
+        &rejected_paths,
         options.output_dir.as_str().into(),
         &batch_config,
     )?;
-    let (eligible_files, rejected_files) =
-        split_legacy_inputs(input_files, options.continue_on_error)?;
 
     // Setup progress tracking
     let (main_pb, progress_callback) =

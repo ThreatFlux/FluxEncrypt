@@ -102,7 +102,6 @@ fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// What all names of an existing file share, so that hard links are recognised.
-/// The standard library offers this on Unix only.
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -110,9 +109,29 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `info` is valid for writes during the call.
+    let found = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    (found != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
+}
+
+/// Check for a link to a file that does not exist, which hides the real output
+fn is_dangling_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) && !path.exists()
 }
 
 impl BatchProcessor {
@@ -159,7 +178,7 @@ impl BatchProcessor {
         let output_dir = output_dir.as_ref();
 
         // Prepare file pairs before anything is written
-        let file_pairs = self.plan_file_pairs(input_files, output_dir, batch_config)?;
+        let file_pairs = self.plan_file_pairs(input_files, &[], output_dir, batch_config)?;
 
         // Create output directory
         std::fs::create_dir_all(output_dir)?;
@@ -206,7 +225,7 @@ impl BatchProcessor {
         let output_dir = output_dir.as_ref();
 
         // Prepare file pairs before anything is written
-        let file_pairs = self.plan_file_pairs(input_files, output_dir, batch_config)?;
+        let file_pairs = self.plan_file_pairs(input_files, &[], output_dir, batch_config)?;
 
         // Create output directory
         std::fs::create_dir_all(output_dir)?;
@@ -443,44 +462,53 @@ impl BatchProcessor {
         Ok((processed_count, total_bytes, failed_files))
     }
 
-    /// Check that no output of a batch would replace an input or another output
+    /// Check that no output of a batch would replace an input, one of
+    /// `other_files` or another output
     ///
     /// [`encrypt_files`](Self::encrypt_files) and
-    /// [`decrypt_files`](Self::decrypt_files) check the files they are given. Call
-    /// this first with the complete list if you leave some of the files out.
+    /// [`decrypt_files`](Self::decrypt_files) do this for the files they are given.
+    /// Call it first if the batch leaves out `other_files` that have to survive.
     ///
     /// # Errors
-    /// Returns an error that names the first output that overlaps another file.
+    /// Returns an error that names the first output that overlaps another file, or
+    /// that is a link to a file that does not exist.
     pub fn check_outputs<P: AsRef<Path>>(
         &self,
         input_files: &[P],
+        other_files: &[P],
         output_dir: P,
         batch_config: &BatchConfig,
     ) -> Result<()> {
-        self.plan_file_pairs(input_files, output_dir.as_ref(), batch_config)
+        self.plan_file_pairs(input_files, other_files, output_dir.as_ref(), batch_config)
             .map(drop)
     }
 
     /// Pair each input with its output, refusing a batch in which one file would
-    /// replace another.
+    /// replace another or one of `other_files`.
     fn plan_file_pairs<P: AsRef<Path>>(
         &self,
         input_files: &[P],
+        other_files: &[P],
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
-        let mut used = input_files
-            .iter()
-            .map(|input| resolve_file(input.as_ref()))
+        let sources = || input_files.iter().chain(other_files);
+        let mut used = sources()
+            .map(|source| resolve_file(source.as_ref()))
             .collect::<std::io::Result<HashSet<_>>>()?;
-        let mut identities: HashSet<_> = input_files
-            .iter()
-            .filter_map(|input| file_identity(input.as_ref()))
+        let mut identities: HashSet<_> = sources()
+            .filter_map(|source| file_identity(source.as_ref()))
             .collect();
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
+            if is_dangling_link(&output_path) {
+                return Err(FluxError::invalid_input(format!(
+                    "Output path is a link to a file that does not exist: {}",
+                    output_path.display()
+                )));
+            }
             let is_new_path = used.insert(resolve_file(&output_path)?);
             let is_new_file =
                 file_identity(&output_path).is_none_or(|identity| identities.insert(identity));
@@ -719,12 +747,67 @@ mod tests {
             let nested_alias = new_folder.join("nested");
             std::os::unix::fs::symlink(&nested, &nested_alias).unwrap();
             assert_batch_refused(&files, &nested_alias.join(".."), &config, &input);
-            // A hard link is the same file under a name of its own.
-            let links = directory.path().join("links");
-            std::fs::create_dir(&links).unwrap();
-            std::fs::hard_link(&input, links.join("report")).unwrap();
-            assert_batch_refused(&files, &links, &config, &input);
         }
+
+        // A hard link is the same file under a name of its own.
+        let links = directory.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        std::fs::hard_link(&input, links.join("report")).unwrap();
+        assert_batch_refused(&files, &links, &config, &input);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_output_link_to_a_new_file_is_refused() {
+        let directory = tempdir().unwrap();
+        let files = ["a", "b"].map(|name| directory.path().join(name));
+        for file in &files {
+            std::fs::write(file, b"message").unwrap();
+        }
+        let output = directory.path().join("out");
+        std::fs::create_dir(&output).unwrap();
+        // Both outputs are b.enc, which the paths do not show before it exists.
+        std::os::unix::fs::symlink("b.enc", output.join("a.enc")).unwrap();
+        let config = BatchConfig {
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let error = BatchProcessor::default()
+            .encrypt_files(&files, output.clone(), keys.public_key(), &config, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a.enc"), "{error}");
+        assert!(!output.join("b.enc").exists());
+    }
+
+    #[test]
+    fn test_other_files_are_protected_but_get_no_output() {
+        let directory = tempdir().unwrap();
+        let [file, other] = ["one", "two"].map(|folder| {
+            let folder = directory.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("report");
+            std::fs::write(&file, folder.to_string_lossy().as_bytes()).unwrap();
+            file
+        });
+        let config = BatchConfig {
+            output_pattern: Some("{name}".to_string()),
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+        let check = |output: &str, others: &[PathBuf]| {
+            BatchProcessor::default().check_outputs(
+                std::slice::from_ref(&file),
+                others,
+                directory.path().join(output),
+                &config,
+            )
+        };
+        // The other file has the same name, and needs no output of its own.
+        check("out", std::slice::from_ref(&other)).unwrap();
+        check("two", &[]).unwrap();
+        check("two", std::slice::from_ref(&other)).unwrap_err();
     }
 
     #[test]

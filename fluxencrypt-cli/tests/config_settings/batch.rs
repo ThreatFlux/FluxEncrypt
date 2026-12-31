@@ -121,14 +121,22 @@ fn a_legacy_batch_does_not_replace_a_v2_file_that_it_skips() {
     }
     let v2_file = fs::read(sandbox.path("in/a")).unwrap();
 
-    sandbox
-        .unconfigured()
-        .args(["batch-decrypt", "--key", "legacy.pem", "--input-dir", "in"])
-        .args(["--output-dir", "in", "--output-pattern", "{name}"])
-        .args(["--recursive", "--flatten", "--continue-on-error"])
-        .assert()
+    let decrypt_into = |output: &str| {
+        sandbox
+            .unconfigured()
+            .args(["batch-decrypt", "--key", "legacy.pem", "--input-dir", "in"])
+            .args(["--output-dir", output, "--output-pattern", "{name}"])
+            .args(["--recursive", "--flatten", "--continue-on-error"])
+            .assert()
+    };
+    decrypt_into("in")
         .failure()
         .stderr(predicate::str::contains("overlaps an input"));
+    // Elsewhere the skipped file's name is free, because it gets no output.
+    decrypt_into("out")
+        .success()
+        .stdout(predicate::str::contains("Failed files"));
+    assert_eq!(fs::read(sandbox.path("out/a")).unwrap(), b"message");
     assert_eq!(fs::read(sandbox.path("in/a")).unwrap(), v2_file);
 }
 
@@ -237,6 +245,17 @@ fn mixed_batch(sandbox: &Sandbox, public_key: &str) {
     fs::write(sandbox.path("in/worse.enc"), &corrupt).unwrap();
 }
 
+/// Decrypt the folder with the stored settings, which has to fail.
+fn failed_batch(sandbox: &Sandbox, output: &str, flags: &[&str]) -> assert_cmd::assert::Assert {
+    sandbox
+        .configured()
+        .args(["batch-decrypt", "--input-dir", "in"])
+        .args(["--output-dir", output])
+        .args(flags)
+        .assert()
+        .failure()
+}
+
 #[test]
 fn stored_continue_on_error_applies_to_both_key_formats_and_modes() {
     for (legacy, private) in [(false, "stored.fek"), (true, "stored.pem")] {
@@ -257,23 +276,12 @@ fn stored_continue_on_error_applies_to_both_key_formats_and_modes() {
                 .args(["config", "get", "continue_on_error"])
                 .assert()
                 .stdout(predicate::str::ends_with("false\n"));
-            let output = format!("stop-{parallel}");
-            sandbox
-                .configured()
-                .args(["batch-decrypt", "--input-dir", "in"])
-                .args(["--output-dir", &output])
-                .assert()
-                .failure()
+            failed_batch(&sandbox, &format!("stop-{parallel}"), &[])
                 .stdout(predicate::str::contains("Results").not());
 
             sandbox.set("continue_on_error", "true");
             let output = format!("continue-{parallel}");
-            sandbox
-                .configured()
-                .args(["batch-decrypt", "--input-dir", "in"])
-                .args(["--output-dir", &output])
-                .assert()
-                .failure()
+            failed_batch(&sandbox, &output, &[])
                 .stdout(predicate::str::contains("bad.enc"))
                 .stdout(predicate::str::contains("worse.enc"));
             let opened = if legacy { "in/good.enc.enc" } else { "good" };
@@ -281,13 +289,8 @@ fn stored_continue_on_error_applies_to_both_key_formats_and_modes() {
                 fs::read(sandbox.path(&output).join(opened)).unwrap(),
                 b"message"
             );
-            sandbox
-                .configured()
-                .args(["batch-decrypt", "--input-dir", "in"])
-                .args(["--output-dir", &format!("{output}-flag")])
-                .arg("--continue-on-error=false")
-                .assert()
-                .failure()
+            let flags = ["--continue-on-error=false"];
+            failed_batch(&sandbox, &format!("{output}-flag"), &flags)
                 .stdout(predicate::str::contains("Results").not());
             sandbox.set("continue_on_error", "false");
         }

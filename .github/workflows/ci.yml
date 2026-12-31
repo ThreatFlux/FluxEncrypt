@@ -216,6 +216,11 @@ jobs:
         set -euo pipefail
         cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --test v2_windows_credentials hybrid_p384_binary_credential_recovery -- --ignored --exact 2>&1 | tee credential-test.log
         grep -Fq 'test hybrid_p384_binary_credential_recovery ... ok' credential-test.log
+    - name: Verify that batches recognise hard links on Windows
+      run: |
+        set -euo pipefail
+        cargo test --locked --target x86_64-pc-windows-gnu -p fluxencrypt --lib test_outputs_that_replace_an_input_are_refused 2>&1 | tee batch-test.log
+        grep -Fq 'test stream::batch::tests::test_outputs_that_replace_an_input_are_refused ... ok' batch-test.log
     - name: Verify private key ACL on Windows
       run: |
         set -euo pipefail

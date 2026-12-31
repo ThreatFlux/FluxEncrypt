@@ -25,8 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file.
 - `BatchProcessor` and legacy RSA batches refuse to start when two outputs share a
   path or an output would replace an input. They overwrote the file and reported
-  success. V2 batches already refused. `BatchProcessor::check_outputs` runs the
-  same check on its own. Hard links are recognised on Unix only.
+  success. V2 batches already refused. Hard links count as the same file, and an
+  output that is a link to a missing file is refused. `BatchProcessor::check_outputs`
+  runs the same check on its own.
 - `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
   second prime modulo the first. It returned the first prime.
 - `EnvSecret` also zeroizes the original value that it keeps, not only the
