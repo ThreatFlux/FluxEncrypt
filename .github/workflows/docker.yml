@@ -186,7 +186,7 @@ jobs:
           user="$(docker container inspect --format '{{.Config.User}}' "${container}")"
           docker rm "${container}" > /dev/null
           if [[ "${user}" != "65532:65532" ]]; then
-            echo "::error::${image} (${platform}) runs as '${user}', expected the distroless nonroot user 65532:65532"
+            echo "::error::${image} (${platform}) runs as '${user}', expected the nonroot user 65532:65532"
             exit 1
           fi
           echo "Runs as USER ${user}"
