@@ -1,6 +1,7 @@
 //! Which file a path leads to, to protect files from being replaced by an output.
 
 use crate::error::{FluxError, Result};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -34,17 +35,75 @@ pub(super) fn check_not_input(output: &Path, input: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+type FileIdentity = same_file::Handle;
+#[cfg(not(windows))]
+type FileIdentity = (u64, u64);
+
+/// The inputs of a batch, the other files it has to keep, and the outputs planned so far
+pub(super) struct FilesInUse {
+    paths: HashSet<PathBuf>,
+    identities: HashSet<FileIdentity>,
+    /// A file that could not be examined, with the reason
+    unknown: Option<(PathBuf, std::io::Error)>,
+}
+
+impl FilesInUse {
+    pub(super) fn new(files: impl Iterator<Item = impl AsRef<Path>>) -> Result<Self> {
+        let mut in_use = Self {
+            paths: HashSet::new(),
+            identities: HashSet::new(),
+            unknown: None,
+        };
+        for file in files {
+            let path = resolve_file(file.as_ref())?.path;
+            in_use.paths.insert(path_key(&path));
+            match file_identity(&path) {
+                Ok(identity) => in_use.identities.extend(identity),
+                Err(error) => in_use.unknown = Some((path, error)),
+            }
+        }
+        Ok(in_use)
+    }
+
+    /// Add an output, unless it would replace one of the files
+    pub(super) fn add_output(&mut self, output: &Path) -> Result<()> {
+        let output_name = output.display();
+        let resolved = resolve_file(output)?;
+        if resolved.dangling_link {
+            return Err(FluxError::invalid_input(format!(
+                "Output path uses a link to a file or folder that does not exist: {output_name}"
+            )));
+        }
+        let is_new_path = self.paths.insert(path_key(&resolved.path));
+        let identity = file_identity(&resolved.path)?;
+        if let (Some(_), Some((file, error))) = (&identity, &self.unknown) {
+            return Err(FluxError::invalid_input(format!(
+                "Cannot tell whether {output_name} would replace {}: {error}",
+                file.display()
+            )));
+        }
+        let is_new_file = identity.is_none_or(|identity| self.identities.insert(identity));
+        if !(is_new_path && is_new_file) {
+            return Err(FluxError::invalid_input(format!(
+                "Output path overlaps an input or another output: {output_name}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Where a path leads, for all spellings of a file, which need not exist yet
-pub(super) struct ResolvedPath {
-    pub(super) path: PathBuf,
+struct ResolvedPath {
+    path: PathBuf,
     /// The path goes through a link whose target does not exist. An
     /// operation may create it, and then the link leads to `path`.
-    pub(super) dangling_link: bool,
+    dangling_link: bool,
 }
 
 /// Follow links and `..`. A missing folder counts as an ordinary one, because an
 /// operation may create it.
-pub(super) fn resolve_file(path: &Path) -> std::io::Result<ResolvedPath> {
+fn resolve_file(path: &Path) -> std::io::Result<ResolvedPath> {
     const MAX_LINKS: usize = 40;
 
     fn parts(path: &Path) -> impl Iterator<Item = PathBuf> {
@@ -81,7 +140,7 @@ pub(super) fn resolve_file(path: &Path) -> std::io::Result<ResolvedPath> {
 
 /// What to compare for a resolved path, because these systems usually treat names
 /// that differ only by case as one file.
-pub(super) fn path_key(resolved: &Path) -> PathBuf {
+fn path_key(resolved: &Path) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) {
         resolved.to_string_lossy().to_lowercase().into()
     } else {
@@ -92,14 +151,14 @@ pub(super) fn path_key(resolved: &Path) -> PathBuf {
 /// What all names of an existing file share, so that hard links are recognised, or
 /// `None` if there is no such file. It needs no permission to read the file.
 #[cfg(unix)]
-pub(super) fn file_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+fn file_identity(path: &Path) -> std::io::Result<Option<FileIdentity>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = existing(std::fs::metadata(path))?;
     Ok(metadata.map(|metadata| (metadata.dev(), metadata.ino())))
 }
 
 #[cfg(windows)]
-pub(super) fn file_identity(path: &Path) -> std::io::Result<Option<same_file::Handle>> {
+fn file_identity(path: &Path) -> std::io::Result<Option<FileIdentity>> {
     use std::os::windows::fs::OpenOptionsExt;
     // Without it, Windows does not open a directory
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -113,7 +172,7 @@ pub(super) fn file_identity(path: &Path) -> std::io::Result<Option<same_file::Ha
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn file_identity(_path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+fn file_identity(_path: &Path) -> std::io::Result<Option<FileIdentity>> {
     Ok(None)
 }
 

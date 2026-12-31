@@ -241,7 +241,8 @@ fn single_file_commands_do_not_replace_a_key_or_settings() {
     sandbox.keygen("v2");
     let files = ["report.enc", "settings.json"].map(|name| sandbox.path(&format!("keys/{name}")));
     let before = files.each_ref().map(|file| fs::read(file).unwrap());
-    for folder in ["keys", "hard"] {
+    // The last path is valid only once a command has created `new`
+    for folder in ["keys", "hard", "new/../keys"] {
         for name in ["report.enc", "settings.json"] {
             for arguments in [
                 ["encrypt", "--key=legacy.pub", "--input=message"],
@@ -263,26 +264,12 @@ fn single_file_commands_do_not_replace_a_key_or_settings() {
         }
     }
     assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+}
 
-    // The path is not valid before the batch creates `new`, and the stream commands too
-    for (command, key) in [
-        ("stream-encrypt", "legacy.pub"),
-        ("stream-decrypt", "keys/report.enc"),
-    ] {
-        for name in ["report.enc", "settings.json"] {
-            sandbox
-                .cli()
-                .args(["--config", "keys/settings.json", command, "--key", key])
-                .args(["--input", "in/report.enc"])
-                .args(["--output", &format!("new/../keys/{name}")])
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains("key or configuration file"));
-        }
-    }
-    assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
-
-    // An additional recipient's key is in use too
+#[test]
+fn encrypt_does_not_replace_the_key_of_a_recipient() {
+    let sandbox = Sandbox::new();
+    sandbox.keygen("v2");
     sandbox.keygen("other");
     let other = fs::read(sandbox.path("other.pub")).unwrap();
     sandbox

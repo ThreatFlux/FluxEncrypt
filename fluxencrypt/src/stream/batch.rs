@@ -7,9 +7,8 @@
 use crate::config::Config;
 use crate::error::{FluxError, Result};
 use crate::keys::{PrivateKey, PublicKey};
-use crate::stream::file_paths::{file_identity, path_key, resolve_file};
+use crate::stream::file_paths::FilesInUse;
 use crate::stream::{FileStreamCipher, cipher::ProgressCallback};
-use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -460,47 +459,12 @@ impl BatchProcessor {
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
-        let sources = input_files
-            .iter()
-            .chain(other_files)
-            .map(|source| Ok(resolve_file(source.as_ref())?.path))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut used: HashSet<_> = sources.iter().map(|source| path_key(source)).collect();
-        let mut identities = HashSet::new();
-        let mut unknown_source = None;
-        for source in &sources {
-            match file_identity(source) {
-                Ok(identity) => identities.extend(identity),
-                Err(error) => unknown_source = Some((source, error)),
-            }
-        }
+        let mut files = FilesInUse::new(input_files.iter().chain(other_files))?;
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
-            let resolved = resolve_file(&output_path)?;
-            if resolved.dangling_link {
-                return Err(FluxError::invalid_input(format!(
-                    "Output path uses a link to a file or folder that does not exist: {}",
-                    output_path.display()
-                )));
-            }
-            let is_new_path = used.insert(path_key(&resolved.path));
-            let identity = file_identity(&resolved.path)?;
-            if let (Some(_), Some((source, error))) = (&identity, &unknown_source) {
-                return Err(FluxError::invalid_input(format!(
-                    "Cannot tell whether {} would replace {}: {error}",
-                    output_path.display(),
-                    source.display()
-                )));
-            }
-            let is_new_file = identity.is_none_or(|identity| identities.insert(identity));
-            if !(is_new_path && is_new_file) {
-                return Err(FluxError::invalid_input(format!(
-                    "Output path overlaps an input or another output: {}",
-                    output_path.display()
-                )));
-            }
+            files.add_output(&output_path)?;
             file_pairs.push((input_path.to_path_buf(), output_path));
         }
         Ok(file_pairs)
