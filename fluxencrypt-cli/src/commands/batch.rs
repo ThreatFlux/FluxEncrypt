@@ -54,7 +54,8 @@ pub struct BatchEncryptCommand {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     continue_on_error: Option<bool>,
 
-    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting
+    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting. A v2
+    /// batch runs in parallel only if it continues on error, and otherwise one file at a time
     #[arg(long)]
     max_parallel: Option<usize>,
 
@@ -94,7 +95,8 @@ pub struct BatchDecryptCommand {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     continue_on_error: Option<bool>,
 
-    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting
+    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting. A v2
+    /// batch runs in parallel only if it continues on error, and otherwise one file at a time
     #[arg(long)]
     max_parallel: Option<usize>,
 
@@ -120,6 +122,8 @@ struct BatchOptions {
     max_parallel: Option<usize>,
     output_pattern: Option<String>,
     flatten: bool,
+    /// Keys and the configuration file, which no output may replace.
+    files_in_use: Vec<PathBuf>,
 }
 
 /// Define `options` for a batch command, which both carry the same arguments.
@@ -143,6 +147,7 @@ macro_rules! batch_options {
                     flatten: self
                         .flatten
                         .unwrap_or_else(|| !settings.preserve_structure()),
+                    files_in_use: settings.files_in_use(&self.key),
                 })
             }
         }
@@ -152,8 +157,8 @@ macro_rules! batch_options {
 batch_options!(BatchEncryptCommand);
 batch_options!(BatchDecryptCommand);
 
-pub fn execute_encrypt(mut cmd: BatchEncryptCommand, settings: &Settings) -> CommandResult {
-    let key = settings.required_public_key(cmd.key.take())?;
+pub fn execute_encrypt(cmd: BatchEncryptCommand, settings: &Settings) -> CommandResult {
+    let key = settings.required_public_key(cmd.key.clone())?;
     let options = cmd.options(settings)?;
     match key {
         PublicKeyInput::V2(key) => execute_v2_encrypt(&options, key, &cmd.recipients),
@@ -179,6 +184,7 @@ fn execute_legacy_encrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
 
     // Create processor and configuration
     let (processor, batch_config) = create_batch_processor_and_config(options);
+    check_legacy_outputs(&processor, &input_files, &[], options, &batch_config)?;
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
@@ -198,8 +204,8 @@ fn execute_legacy_encrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
     check_stored_continue(options, &result)
 }
 
-pub fn execute_decrypt(mut cmd: BatchDecryptCommand, settings: &Settings) -> CommandResult {
-    let key = settings.required_private_key(cmd.key.take())?;
+pub fn execute_decrypt(cmd: BatchDecryptCommand, settings: &Settings) -> CommandResult {
+    let key = settings.required_private_key(cmd.key.clone())?;
     let options = cmd.options(settings)?;
     match key {
         PrivateKeyInput::V2(key) => execute_v2_decrypt(&options, key),
@@ -231,10 +237,11 @@ fn execute_legacy_decrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    processor.check_outputs(
+    check_legacy_outputs(
+        &processor,
         &eligible_files,
         &rejected_paths,
-        options.output_dir.as_str().into(),
+        options,
         &batch_config,
     )?;
 
@@ -255,6 +262,23 @@ fn execute_legacy_decrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
     main_pb.finish_with_message("Decryption completed");
     display_batch_results("Decryption", &result, start_time.elapsed());
     check_stored_continue(options, &result)
+}
+
+/// Refuse a batch in which an output would replace an input, a file that the batch
+/// skips, another output, a key or the configuration file. V2 batches need no such
+/// check, because they never replace a file.
+fn check_legacy_outputs(
+    processor: &BatchProcessor,
+    inputs: &[PathBuf],
+    skipped: &[PathBuf],
+    options: &BatchOptions,
+    batch_config: &BatchConfig,
+) -> CommandResult {
+    let output_dir = PathBuf::from(&options.output_dir);
+    processor.check_outputs(inputs, skipped, output_dir.clone(), batch_config)?;
+    processor
+        .check_outputs(inputs, &options.files_in_use, output_dir, batch_config)
+        .map_err(|e| anyhow::anyhow!("The batch would replace a key or configuration file. {e}"))
 }
 
 /// Files that failed, with the reason.

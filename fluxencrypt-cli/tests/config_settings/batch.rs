@@ -141,6 +141,141 @@ fn a_legacy_batch_does_not_replace_a_v2_file_that_it_skips() {
     assert_eq!(fs::read(sandbox.path("in/a")).unwrap(), v2_file);
 }
 
+/// A sandbox with one legacy file for each of the names in `in`, a private key at
+/// `keys/report.enc` and other names for the folder and the files in it.
+fn key_in_reach() -> Sandbox {
+    let sandbox = Sandbox::new();
+    sandbox.legacy_keygen("legacy");
+    for folder in ["in", "keys", "hard"] {
+        fs::create_dir(sandbox.path(folder)).unwrap();
+    }
+    fs::write(sandbox.path("message"), b"message").unwrap();
+    for name in ["report.enc", "settings.json"] {
+        sandbox
+            .unconfigured()
+            .args(["stream-encrypt", "--key", "legacy.pub"])
+            .args(["--input", "message", "--output", &format!("in/{name}")])
+            .assert()
+            .success();
+    }
+    fs::rename(sandbox.path("legacy.pem"), sandbox.path("keys/report.enc")).unwrap();
+    fs::write(
+        sandbox.path("keys/settings.json"),
+        r#"{"default_private_key": "report.enc", "preserve_structure": false}"#,
+    )
+    .unwrap();
+    for name in ["report.enc", "settings.json"] {
+        let file = sandbox.path(&format!("keys/{name}"));
+        fs::hard_link(file, sandbox.path(&format!("hard/{name}"))).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("keys", sandbox.path("link")).unwrap();
+    sandbox
+}
+
+const ALIASES: &[&str] = if cfg!(unix) {
+    &["keys", "hard", "link", "new/../keys"]
+} else {
+    &["keys", "hard"]
+};
+
+#[test]
+fn a_legacy_batch_does_not_replace_its_key_or_settings() {
+    let sandbox = key_in_reach();
+    let files = ["report.enc", "settings.json"].map(|name| sandbox.path(&format!("keys/{name}")));
+    let before = files.each_ref().map(|file| fs::read(file).unwrap());
+    let run = |arguments: [&str; 3], input: &str, output: &str| {
+        sandbox
+            .cli()
+            .args(["--config", "keys/settings.json"])
+            .args(arguments)
+            .args(["--input-dir", input, "--output-dir", output])
+            .args(["--output-pattern", "{name}"])
+            .assert()
+    };
+
+    for output in ALIASES {
+        for input in ["in/report.enc", "in/settings.json"] {
+            for arguments in [
+                // The key from the settings, and from the flag
+                ["batch-decrypt", "--flatten", "--continue-on-error"],
+                ["batch-decrypt", "--flatten", "--key=keys/report.enc"],
+                // Also the stored private key that this command does not use
+                ["batch-encrypt", "--flatten", "--key=legacy.pub"],
+            ] {
+                run(arguments, input, output)
+                    .failure()
+                    .stderr(predicate::str::contains("key or configuration file"));
+            }
+        }
+    }
+    assert!(!sandbox.path("new").exists());
+    assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+
+    run(["batch-decrypt", "--flatten", "--recursive"], "in", "out").success();
+    assert_eq!(
+        fs::read(sandbox.path("out/report.enc")).unwrap(),
+        b"message"
+    );
+}
+
+#[test]
+fn a_batch_does_not_replace_a_key_from_the_environment() {
+    let sandbox = key_in_reach();
+    let key = fs::read(sandbox.path("keys/report.enc")).unwrap();
+    sandbox
+        .unconfigured()
+        .env("FLUXENCRYPT_PRIVATE_KEY", "keys/report.enc")
+        .args(["batch-decrypt", "--input-dir", "in/report.enc"])
+        .args(["--output-dir", "keys", "--output-pattern", "{name}"])
+        .arg("--flatten")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("key or configuration file"));
+    assert_eq!(fs::read(sandbox.path("keys/report.enc")).unwrap(), key);
+}
+
+#[test]
+fn single_file_commands_do_not_replace_a_key_or_settings() {
+    let sandbox = key_in_reach();
+    sandbox.keygen("v2");
+    let files = ["report.enc", "settings.json"].map(|name| sandbox.path(&format!("keys/{name}")));
+    let before = files.each_ref().map(|file| fs::read(file).unwrap());
+    for folder in ["keys", "hard"] {
+        for name in ["report.enc", "settings.json"] {
+            for arguments in [
+                ["encrypt", "--key=legacy.pub", "--input=message"],
+                ["encrypt", "--key=legacy.pub", "--data=message"],
+                ["encrypt", "--key=v2.pub", "--data=message"],
+                ["decrypt", "--raw", "--input=in/report.enc"],
+                ["stream-encrypt", "--key=legacy.pub", "--input=message"],
+                ["stream-decrypt", "--verbose", "--input=in/report.enc"],
+            ] {
+                sandbox
+                    .cli()
+                    .args(["--config", "keys/settings.json"])
+                    .args(arguments)
+                    .args(["--output", &format!("{folder}/{name}")])
+                    .assert()
+                    .failure()
+                    .stderr(predicate::str::contains("key or configuration file"));
+            }
+        }
+    }
+    assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+
+    // An additional recipient's key is in use too
+    sandbox.keygen("other");
+    let other = fs::read(sandbox.path("other.pub")).unwrap();
+    sandbox
+        .unconfigured()
+        .args(["encrypt", "--key", "v2.pub", "--recipient", "other.pub"])
+        .args(["--data", "message", "--output", "other.pub"])
+        .assert()
+        .failure();
+    assert_eq!(fs::read(sandbox.path("other.pub")).unwrap(), other);
+}
+
 /// The key that must win, and the ones named by the variable and the flag.
 const KEY_CHOICES: [(&str, Option<&str>, Option<&str>); 3] = [
     ("stored", None, None),

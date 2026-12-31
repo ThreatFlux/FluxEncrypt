@@ -172,6 +172,7 @@ fn write_output(data: &[u8], output: &Option<String>, source_description: &str) 
 pub fn execute(mut cmd: DecryptCommand, settings: &Settings) -> CommandResult {
     validate_arguments(&cmd)?;
     cmd.key = settings.private_key_or_env(cmd.key);
+    settings.check_output(cmd.output.as_ref(), &cmd.key)?;
 
     let key_input = crate::commands::v2::selected_private_key(cmd.key.as_deref())?;
     let private_key = match key_input {

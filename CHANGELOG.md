@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output whose path uses a link to a missing file or folder is refused, because
   the batch could create the target. `BatchProcessor::check_outputs`
   runs the same check on its own.
+- Encryption and decryption refuse an output that would replace the configuration
+  file or a key file that the settings, the environment or the command line name.
 - `BatchConfig::max_parallel` and `--max-parallel` limit legacy RSA batches. They
   used the whole Rayon thread pool whatever the limit was.
 - A legacy batch in which a file failed no longer ends with "completed

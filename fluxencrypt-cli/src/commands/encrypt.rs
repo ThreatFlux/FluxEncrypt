@@ -53,6 +53,7 @@ pub struct EncryptCommand {
 pub fn execute(mut cmd: EncryptCommand, settings: &Settings) -> CommandResult {
     validate_arguments(&cmd)?;
     cmd.key = settings.public_key_or_env(cmd.key);
+    settings.check_output(cmd.output.as_ref(), cmd.key.iter().chain(&cmd.recipients))?;
 
     let key_input = crate::commands::v2::selected_public_key(cmd.key.as_deref())?;
     let public_key = match key_input {

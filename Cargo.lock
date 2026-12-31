@@ -870,6 +870,7 @@ dependencies = [
  "predicates",
  "rayon",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

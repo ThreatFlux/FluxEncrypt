@@ -99,12 +99,15 @@ impl FluxEncryptConfig {
 /// no file holds is `None`, and its accessor returns the built-in value.
 pub struct Settings {
     config: FluxEncryptConfig,
+    /// The file that the settings were read from
+    file: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             config: FluxEncryptConfig::EMPTY,
+            file: None,
         }
     }
 }
@@ -134,7 +137,10 @@ impl Settings {
         let directory = directory.parent().unwrap_or(Path::new("/"));
         resolve_settings(&mut config, directory)
             .map_err(|e| anyhow::anyhow!("Invalid config file {}: {}", path.display(), e))?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            file: Some(path),
+        })
     }
 
     /// The stored key path, unless a flag or the environment variable names one.
@@ -159,6 +165,47 @@ impl Settings {
         let path = self.private_key_or_env(flag);
         let key = v2::selected_private_key(path.as_deref())?;
         required(key, "--key or set FLUXENCRYPT_PRIVATE_KEY", "private_key")
+    }
+
+    /// The files that no output may replace: the configuration file, the keys that it
+    /// stores, those in the environment, and the `keys` named on the command line.
+    pub fn files_in_use<'a>(&self, keys: impl IntoIterator<Item = &'a String>) -> Vec<PathBuf> {
+        let stored = [
+            &self.config.default_public_key,
+            &self.config.default_private_key,
+        ];
+        let variables = ["FLUXENCRYPT_PUBLIC_KEY", "FLUXENCRYPT_PRIVATE_KEY"];
+        let mut files: Vec<_> = self.file.iter().cloned().collect();
+        files.extend(stored.into_iter().flatten().map(PathBuf::from));
+        files.extend(
+            variables
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from),
+        );
+        files.extend(keys.into_iter().map(PathBuf::from));
+        // A variable can also hold the key itself
+        files.retain(|file| file.is_file());
+        files
+    }
+
+    /// Refuse an output that would replace one of the files in use.
+    pub fn check_output<'a>(
+        &self,
+        output: Option<&String>,
+        keys: impl IntoIterator<Item = &'a String>,
+    ) -> CommandResult {
+        let Some(output) = output else {
+            return Ok(());
+        };
+        for file in self.files_in_use(keys) {
+            if same_file::is_same_file(output, file).unwrap_or(false) {
+                return Err(anyhow::anyhow!(
+                    "Output path would replace a key or configuration file: {output}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn required_output_dir(&self, flag: Option<String>) -> anyhow::Result<String> {

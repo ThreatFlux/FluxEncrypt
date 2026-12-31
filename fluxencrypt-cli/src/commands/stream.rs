@@ -70,6 +70,7 @@ pub struct StreamDecryptCommand {
 
 pub fn execute_encrypt(mut cmd: StreamEncryptCommand, settings: &Settings) -> CommandResult {
     cmd.verbose |= settings.verbose();
+    settings.check_output(Some(&cmd.output), cmd.key.iter().chain(&cmd.recipients))?;
     let key_data = match settings.required_public_key(cmd.key.take())? {
         PublicKeyInput::V2(key) => return encrypt_v2(&cmd, key, settings),
         PublicKeyInput::Legacy(bytes) => bytes,
@@ -115,6 +116,7 @@ pub fn execute_encrypt(mut cmd: StreamEncryptCommand, settings: &Settings) -> Co
 
 pub fn execute_decrypt(mut cmd: StreamDecryptCommand, settings: &Settings) -> CommandResult {
     cmd.verbose |= settings.verbose();
+    settings.check_output(Some(&cmd.output), &cmd.key)?;
     let key_data = match settings.required_private_key(cmd.key.take())? {
         PrivateKeyInput::V2(key) => return decrypt_v2(&cmd, &key),
         PrivateKeyInput::Legacy(bytes) => bytes,
