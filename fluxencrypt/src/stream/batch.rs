@@ -41,7 +41,8 @@ pub struct BatchResult {
 pub struct BatchConfig {
     /// Whether to continue processing on error
     pub continue_on_error: bool,
-    /// Maximum number of parallel operations
+    /// Maximum number of parallel operations; zero counts as one, and `None` leaves
+    /// it to the Rayon thread pool, whose size is a limit too
     pub max_parallel: Option<usize>,
     /// File name pattern for output files
     pub output_pattern: Option<String>,
@@ -81,7 +82,8 @@ fn name_failed_file(mut error: FluxError, input: &Path, output: &Path) -> FluxEr
 }
 
 /// One path for all spellings of a file, which need not exist yet: links and `..`
-/// are followed as far as the file system has them.
+/// are followed as far as the file system has them. It also leads to the file while
+/// a folder before `..` in `path` is still missing, which the batch may create.
 fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
@@ -94,11 +96,17 @@ fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
             resolved = existing;
         }
     }
-    // These systems usually treat names that differ only by case as one file.
-    if cfg!(any(windows, target_os = "macos")) {
-        resolved = resolved.to_string_lossy().to_lowercase().into();
-    }
     Ok(resolved)
+}
+
+/// What to compare for a resolved path, because these systems usually treat names
+/// that differ only by case as one file.
+fn path_key(resolved: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        resolved.to_string_lossy().to_lowercase().into()
+    } else {
+        resolved.to_path_buf()
+    }
 }
 
 /// What all names of an existing file share, so that hard links are recognised.
@@ -269,25 +277,38 @@ impl BatchProcessor {
         use rayon::prelude::*;
 
         let finished = AtomicU64::new(0);
-        let results: Vec<_> = file_pairs
-            .par_iter()
-            .map(|(input_path, output_path)| {
-                let result = process(input_path, output_path);
-                match &result {
-                    Ok(_) => {
-                        let current = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Some(callback) = &progress {
-                            callback(current, file_pairs.len() as u64);
+        let process_all = || -> Vec<_> {
+            file_pairs
+                .par_iter()
+                .map(|(input_path, output_path)| {
+                    let result = process(input_path, output_path);
+                    match &result {
+                        Ok(_) => {
+                            let current = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(callback) = &progress {
+                                callback(current, file_pairs.len() as u64);
+                            }
                         }
+                        Err(e) if batch_config.continue_on_error => {
+                            log::warn!("Failed to {operation} {}: {e}", input_path.display());
+                        }
+                        Err(_) => {}
                     }
-                    Err(e) if batch_config.continue_on_error => {
-                        log::warn!("Failed to {operation} {}: {e}", input_path.display());
-                    }
-                    Err(_) => {}
-                }
-                result
-            })
-            .collect();
+                    result
+                })
+                .collect()
+        };
+        // A pool of its own keeps the batch to a limit below the current one
+        let results = match batch_config.max_parallel {
+            Some(limit) if limit < rayon::current_num_threads() => rayon::ThreadPoolBuilder::new()
+                .num_threads(limit.max(1))
+                .build()
+                .map_err(|e| {
+                    FluxError::config(format!("Cannot start {limit} parallel workers: {e}"))
+                })?
+                .install(process_all),
+            _ => process_all(),
+        };
         Self::summarize(file_pairs, results, batch_config.continue_on_error)
     }
 
@@ -482,26 +503,30 @@ impl BatchProcessor {
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
-        let sources = || input_files.iter().chain(other_files);
-        let mut used = sources()
+        let sources = input_files
+            .iter()
+            .chain(other_files)
             .map(|source| resolve_file(source.as_ref()))
-            .collect::<std::io::Result<HashSet<_>>>()?;
-        let mut identities: HashSet<_> = sources()
-            .filter_map(|source| file_identity(source.as_ref()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut used: HashSet<_> = sources.iter().map(|source| path_key(source)).collect();
+        let mut identities: HashSet<_> = sources
+            .iter()
+            .filter_map(|source| file_identity(source))
             .collect();
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
-            if is_dangling_link(&output_path) {
+            let resolved = resolve_file(&output_path)?;
+            if is_dangling_link(&resolved) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path is a link to a file that does not exist: {}",
                     output_path.display()
                 )));
             }
-            let is_new_path = used.insert(resolve_file(&output_path)?);
+            let is_new_path = used.insert(path_key(&resolved));
             let is_new_file =
-                file_identity(&output_path).is_none_or(|identity| identities.insert(identity));
+                file_identity(&resolved).is_none_or(|identity| identities.insert(identity));
             if !(is_new_path && is_new_file) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path overlaps an input or another output: {}",
@@ -744,6 +769,72 @@ mod tests {
         std::fs::create_dir(&links).unwrap();
         std::fs::hard_link(&input, links.join("report")).unwrap();
         assert_batch_refused(&files, &links, &config, &input);
+        // Creating the output folder makes this way to the link valid.
+        let created = directory.path().join("created");
+        assert_batch_refused(&files, &created.join("../links"), &config, &input);
+        assert!(!created.exists());
+        let input = [created.join("../report")];
+        assert_batch_refused(&input, &links, &config, &files[0]);
+    }
+
+    /// Run a batch in a pool of six workers and return how many files it processed at
+    /// the same time. The callback runs in the worker of its file, so it can tell.
+    #[cfg(feature = "parallel")]
+    fn most_at_once(
+        run: impl FnOnce(Option<ProgressCallback>) -> Result<BatchResult> + Send,
+    ) -> usize {
+        use std::sync::{Arc, Mutex};
+
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let shared = Arc::clone(&counts);
+        let callback: ProgressCallback = Box::new(move |_, _| {
+            {
+                let (running, most) = &mut *shared.lock().unwrap();
+                *running += 1;
+                *most = (*most).max(*running);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            shared.lock().unwrap().0 -= 1;
+        });
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(6).build();
+        let result = workers.unwrap().install(|| run(Some(callback))).unwrap();
+        assert_eq!(result.processed_count, 12);
+        counts.lock().unwrap().1
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn test_parallel_batches_keep_to_the_limit() {
+        let directory = tempdir().unwrap();
+        let [plain, encrypted, decrypted] =
+            ["plain", "encrypted", "decrypted"].map(|name| directory.path().join(name));
+        std::fs::create_dir(&plain).unwrap();
+        for number in 0..12 {
+            std::fs::write(plain.join(number.to_string()), b"message").unwrap();
+        }
+        let files_in =
+            |folder: &Path| -> Vec<_> { (0..12).map(|n| folder.join(n.to_string())).collect() };
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let batch = BatchProcessor::default();
+
+        for limit in [1, 2, 4] {
+            let config = BatchConfig {
+                max_parallel: Some(limit),
+                output_pattern: Some("{name}".to_string()),
+                preserve_structure: false,
+                ..BatchConfig::default()
+            };
+            let most = most_at_once(|progress| {
+                let (files, output) = (files_in(&plain), encrypted.clone());
+                batch.encrypt_files(&files, output, keys.public_key(), &config, progress)
+            });
+            assert!(most <= limit, "encrypted {most} files at once, not {limit}");
+            let most = most_at_once(|progress| {
+                let (files, output) = (files_in(&encrypted), decrypted.clone());
+                batch.decrypt_files(&files, output, keys.private_key(), &config, progress)
+            });
+            assert!(most <= limit, "decrypted {most} files at once, not {limit}");
+        }
     }
 
     #[cfg(unix)]
@@ -758,17 +849,21 @@ mod tests {
         std::fs::create_dir(&output).unwrap();
         // Both outputs are b.enc, which the paths do not show before it exists.
         std::os::unix::fs::symlink("b.enc", output.join("a.enc")).unwrap();
+        // This way to the folder is valid once the batch has created `new`.
+        let detour = output.join("new/..");
         let config = BatchConfig {
             preserve_structure: false,
             ..BatchConfig::default()
         };
         let keys = crate::keys::KeyPair::generate(2048).unwrap();
-        let error = BatchProcessor::default()
-            .encrypt_files(&files, output.clone(), keys.public_key(), &config, None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("a.enc"), "{error}");
-        assert!(!output.join("b.enc").exists());
+        for output_dir in [output.clone(), detour] {
+            let error = BatchProcessor::default()
+                .encrypt_files(&files, output_dir, keys.public_key(), &config, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("a.enc"), "{error}");
+            assert!(!output.join("b.enc").exists());
+        }
     }
 
     #[test]
