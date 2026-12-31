@@ -1,6 +1,6 @@
 name: Docker
 
-# Builds the distroless fluxencrypt-cli image from the root Dockerfile for
+# Builds the scratch-based fluxencrypt-cli image from the root Dockerfile for
 # linux/amd64 and linux/arm64 and publishes it to ghcr.io/threatflux/fluxencrypt.
 # The image is pushed by digest only; it gets its tags after every platform
 # passed the smoke test, Trivy scanned it and keyless cosign signed it, so a
@@ -157,9 +157,9 @@ jobs:
         build-args: |
           VERSION=${{ github.ref_name }}
 
-      # The runtime image is distroless (no shell), so the CLI itself is the
+      # The runtime image is scratch-based (no shell), so the CLI itself is the
       # smoke test: scripts/docker-smoke.sh generates keys and round-trips a
-      # file, and the image must run as the distroless nonroot user. Pull
+      # file, and the image must run as its nonroot user. Pull
       # requests test the exported amd64 image; pushes test every pushed
       # platform by digest (QEMU runs the non-native one).
     - name: Smoke test image
@@ -172,7 +172,7 @@ jobs:
         set -euo pipefail
         # smoke_test PLATFORM IMAGE: runs the roundtrip smoke test and
         # --help on one platform of IMAGE and checks that it runs as the
-        # distroless nonroot user.
+        # nonroot user.
         smoke_test() {
           local platform="$1" image="$2" container user reported
           echo "::group::Smoke test ${platform}"

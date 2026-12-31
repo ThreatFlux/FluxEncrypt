@@ -1,5 +1,5 @@
-# FluxEncrypt has no system TLS/DNS dependency: ring and Rust RSA are linked
-# into a static PIE. Use Alpine's maintained musl archive, not Rust's bundled
+# FluxEncrypt has no system TLS/DNS dependency: ring, AWS-LC and RustCrypto are
+# linked into a static PIE. Use Alpine's maintained musl archive, not Rust's bundled
 # CRT, and prove the selected libc from the linker map on every architecture.
 FROM rust:1.101.0-alpine3.24@sha256:35e1d77c3d3b5ba76e45a220f399bb331f6fdec5542b902bbbf76f4cd5c925ac AS builder
 

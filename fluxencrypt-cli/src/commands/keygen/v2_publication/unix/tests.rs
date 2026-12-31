@@ -116,6 +116,7 @@ fn owner_recovers_zero_mode_lock_directory_without_changing_umask() {
 fn new_lock_objects_recover_from_umask_0777() {
     let output = tempfile::tempdir().unwrap();
     let public = output.path().join("recipient.pub");
+    // Re-executes this test binary with a fixed test name, not external input.
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg("umask 0777; exec \"$0\" --exact \"$1\" --nocapture")

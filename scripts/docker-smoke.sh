@@ -2,7 +2,7 @@
 # Smoke-test a FluxEncrypt image: scripts/docker-smoke.sh IMAGE
 #
 # The image's entrypoint is the CLI and the runtime may have no shell
-# (distroless), so every step runs the CLI directly. Keys and files live in a
+# (scratch), so every step runs the CLI directly. Keys and files live in a
 # host temporary directory mounted at /work, owned by the invoking user.
 #
 # Set SMOKE_PLATFORM (for example linux/arm64) to test one platform of a

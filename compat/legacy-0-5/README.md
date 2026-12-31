@@ -1,3 +1,5 @@
+# Persisted secret compatibility (0.5)
+
 This isolated workspace deliberately keeps the published `fluxencrypt = 0.5.0`
 consumer as a historical compatibility baseline. It is not a production
 dependency or a member of the current release workspace.
@@ -9,5 +11,10 @@ layout. GitHub CI checks those exact bytes with both the published 0.5 library
 and current source, then checks bidirectional interoperability for rollback.
 
 The legacy implementation is not used for real secrets or private RSA work.
-Keep its exact version and lockfile when updating active dependencies. Tests
-run on GitHub; local contributor gates remain formatting and lint.
+Keep its exact version when updating active dependencies. CI runs this check in
+the `Persisted secret compatibility (0.5)` job; `make ci-local` does not. To run
+it from the repository root:
+
+```bash
+cargo run --locked --manifest-path compat/legacy-0-5/Cargo.toml
+```

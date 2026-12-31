@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate a new RSA key pair
+    /// Generate a v2 recipient key pair, or a legacy RSA key pair
     Keygen(keygen::KeygenCommand),
 
     /// Encrypt a file or data

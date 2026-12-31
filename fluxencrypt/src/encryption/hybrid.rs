@@ -36,7 +36,8 @@ impl HybridCipher {
     ///
     /// # Returns
     /// The encrypted data as a byte vector in format:
-    /// [encrypted_session_key(512 bytes)][nonce(12 bytes)][ciphertext+tag]
+    /// `[encrypted_session_key][nonce(12 bytes)][ciphertext+tag]`. The session
+    /// key field is as long as the RSA modulus (512 bytes for RSA-4096).
     pub fn encrypt(&self, public_key: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>> {
         // Check size limit: 512KB maximum for blob encryption
         const MAX_BLOB_SIZE: usize = 512 * 1024; // 512KB

@@ -96,7 +96,7 @@ jobs:
                 ((.head.ref == "automation/release" and
                   (.user.login == "threatflux-automation[bot]" or .user.login == "github-actions[bot]")) or
                  (.head.ref == $recovery and .user.type == "User")))' <<< "${proposals}" >/dev/null || {
-            echo "::error::Untagged v${version} requires a reviewed release proposal for this exact main commit. See docs/MODERNIZATION.md for recovery."
+            echo "::error::Untagged v${version} requires a reviewed release proposal for this exact main commit. See CONTRIBUTING.md for recovery."
             exit 1
           }
         fi

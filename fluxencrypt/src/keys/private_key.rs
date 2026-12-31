@@ -40,8 +40,8 @@ impl PrivateKey {
 
     /// Get a reference to the inner RSA private key.
     ///
-    /// This compatibility accessor exposes RustCrypto's representation, whose
-    /// private decrypt/sign operations remain affected by RUSTSEC-2023-0071.
+    /// This compatibility accessor exposes RustCrypto's representation. Private
+    /// decrypt/sign operations called on it do not go through AWS-LC.
     /// Use `RsaOaepCipher::decrypt` for FluxEncrypt's AWS-LC-backed decryption.
     pub fn inner(&self) -> &RsaPrivateKey {
         &self.inner

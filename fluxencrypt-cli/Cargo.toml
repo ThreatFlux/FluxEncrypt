@@ -11,6 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 description = "Command line interface for FluxEncrypt encryption SDK"
+readme = "../README.md"
 
 [[bin]]
 name = "fluxencrypt-cli"
