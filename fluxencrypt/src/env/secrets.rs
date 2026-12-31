@@ -7,7 +7,7 @@
 use crate::error::{FluxError, Result};
 use crate::keys::{PrivateKey, PublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Supported secret formats in environment variables
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum SecretFormat {
 
 /// A secret loaded from an environment variable
 #[derive(ZeroizeOnDrop)]
+// Same fields as the drop above, so tests can check them without reading freed memory.
+#[cfg_attr(test, derive(zeroize::Zeroize))]
 #[allow(unused_assignments)] // False positive: fields are used via getter methods
 pub struct EnvSecret {
     /// The raw secret data
@@ -34,7 +36,6 @@ pub struct EnvSecret {
     #[zeroize(skip)]
     format: SecretFormat,
     /// The original string value (for debugging)
-    #[zeroize(skip)]
     original: String,
 }
 
@@ -66,6 +67,8 @@ impl EnvSecret {
 
     /// Create a secret from a string with a specified format
     pub fn from_string_with_format(value: String, format: SecretFormat) -> Result<Self> {
+        // Also wipe the value when decoding fails.
+        let mut value = Zeroizing::new(value);
         let data = match format {
             SecretFormat::Raw => Self::decode_raw(&value),
             SecretFormat::Base64 => Self::decode_base64(&value)?,
@@ -74,7 +77,7 @@ impl EnvSecret {
             SecretFormat::FilePath => Self::read_from_file(&value)?,
         };
 
-        Ok(Self::new(data, format, value))
+        Ok(Self::new(data, format, std::mem::take(&mut *value)))
     }
 
     /// Decode raw string data
@@ -200,12 +203,12 @@ impl EnvSecret {
         match self.format {
             SecretFormat::Pem => {
                 // Parse PEM format
-                let pem_str = self.as_string()?;
+                let pem_str = Zeroizing::new(self.as_string()?);
                 crate::keys::parsing::parse_private_key_from_str(&pem_str)
             }
             _ => {
                 // Try to parse as PEM first, then other formats
-                if let Ok(pem_str) = self.as_string()
+                if let Ok(pem_str) = self.as_string().map(Zeroizing::new)
                     && let Ok(key) = crate::keys::parsing::parse_private_key_from_str(&pem_str)
                 {
                     return Ok(key);
@@ -297,6 +300,23 @@ mod tests {
         assert_eq!(secret.as_bytes(), b"hello world");
         assert_eq!(secret.format(), SecretFormat::Raw);
         assert_eq!(secret.as_string().unwrap(), "hello world");
+    }
+
+    #[test]
+    fn test_zeroize_clears_decoded_and_original_values() {
+        use zeroize::Zeroize;
+
+        let mut secret = EnvSecret::from_string_with_format(
+            "SGVsbG8gV29ybGQ=".to_string(),
+            SecretFormat::Base64,
+        )
+        .unwrap();
+        assert_eq!(secret.original(), "SGVsbG8gV29ybGQ=");
+
+        secret.zeroize();
+
+        assert_eq!(secret.as_bytes(), b"");
+        assert_eq!(secret.original(), "");
     }
 
     #[test]

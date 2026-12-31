@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
   second prime modulo the first. It returned the first prime.
+- `EnvSecret` also zeroizes the original value that it keeps, not only the
+  decoded bytes.
 
 ## [0.10.0]
 
