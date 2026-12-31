@@ -75,6 +75,27 @@ fn name_failed_file(error: FluxError, input: &Path, output: &Path) -> FluxError 
     }
 }
 
+/// One path for all spellings of a file, which need not exist yet: links and `..`
+/// are followed as far as the file system has them.
+fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        if component == Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        if let Ok(existing) = std::fs::canonicalize(&resolved) {
+            resolved = existing;
+        }
+    }
+    // These systems usually treat names that differ only by case as one file.
+    if cfg!(any(windows, target_os = "macos")) {
+        resolved = resolved.to_string_lossy().to_lowercase().into();
+    }
+    Ok(resolved)
+}
+
 impl BatchProcessor {
     /// Create a new batch processor
     pub fn new(config: Config) -> Self {
@@ -411,16 +432,15 @@ impl BatchProcessor {
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
-        // Absolute, because a relative and an absolute path can name the same file.
         let mut used = input_files
             .iter()
-            .map(std::path::absolute)
+            .map(|input| resolve_file(input.as_ref()))
             .collect::<std::io::Result<HashSet<_>>>()?;
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
-            if !used.insert(std::path::absolute(&output_path)?) {
+            if !used.insert(resolve_file(&output_path)?) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path overlaps an input or another output: {}",
                     output_path.display()
@@ -619,7 +639,25 @@ mod tests {
         };
 
         let files = [input.clone()];
-        assert_batch_refused(&files, directory.path(), &config, &input);
+        let new_folder = directory.path().join("new");
+        for output in [directory.path().to_path_buf(), new_folder.join("..")] {
+            assert_batch_refused(&files, &output, &config, &input);
+        }
+        std::fs::create_dir(&new_folder).unwrap();
+        assert_batch_refused(&files, &new_folder.join(".."), &config, &input);
+
+        #[cfg(unix)]
+        {
+            let alias = new_folder.join("alias");
+            std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+            assert_batch_refused(&files, &alias, &config, &input);
+            // `..` leaves the folder that the link names, not the one that holds it.
+            let nested = directory.path().join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            let nested_alias = new_folder.join("nested");
+            std::os::unix::fs::symlink(&nested, &nested_alias).unwrap();
+            assert_batch_refused(&files, &nested_alias.join(".."), &config, &input);
+        }
     }
 
     #[test]

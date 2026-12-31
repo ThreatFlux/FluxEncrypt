@@ -9,7 +9,7 @@ use crate::keys::{PrivateKey, PublicKey};
 use base64::{
     DecodeSliceError, Engine, decoded_len_estimate, engine::general_purpose::STANDARD as BASE64,
 };
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Supported secret formats in environment variables
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,17 +89,18 @@ impl EnvSecret {
 
     /// Decode base64 string data
     fn decode_base64(value: &str) -> Result<Vec<u8>> {
-        // Wiped if a late error drops the bytes decoded so far.
-        let mut result = Zeroizing::new(vec![0; decoded_len_estimate(value.len())]);
-        let length = BASE64
-            .decode_slice(value, &mut result)
-            .map_err(|error| match error {
-                DecodeSliceError::DecodeError(e) => e.to_string(),
-                DecodeSliceError::OutputSliceTooSmall => error.to_string(),
-            })
-            .map_err(|e| FluxError::invalid_input(format!("Invalid base64: {}", e)))?;
+        let mut result = vec![0; decoded_len_estimate(value.len())];
+        let length = Self::wipe_on_error(&mut result, |buffer| {
+            BASE64
+                .decode_slice(value, buffer)
+                .map_err(|error| match error {
+                    DecodeSliceError::DecodeError(e) => e.to_string(),
+                    DecodeSliceError::OutputSliceTooSmall => error.to_string(),
+                })
+                .map_err(|e| FluxError::invalid_input(format!("Invalid base64: {}", e)))
+        })?;
         result.truncate(length);
-        Ok(std::mem::take(&mut *result))
+        Ok(result)
     }
 
     /// Decode hexadecimal string data
@@ -109,17 +110,25 @@ impl EnvSecret {
             return Err(FluxError::invalid_input("Hex string must have even length"));
         }
 
-        // Wiped if a late error drops the bytes decoded so far. The capacity is
-        // exact, so growth leaves no copy behind.
-        let mut result = Zeroizing::new(Vec::with_capacity(clean_value.len() / 2));
-        for chunk in clean_value.as_bytes().chunks(2) {
-            let hex_str = std::str::from_utf8(chunk)
-                .map_err(|_| FluxError::invalid_input("Invalid hex characters"))?;
-            let byte = u8::from_str_radix(hex_str, 16)
-                .map_err(|_| FluxError::invalid_input("Invalid hex characters"))?;
-            result.push(byte);
-        }
-        Ok(std::mem::take(&mut *result))
+        let mut result = vec![0; clean_value.len() / 2];
+        Self::wipe_on_error(&mut result, |buffer| {
+            for (byte, pair) in buffer.iter_mut().zip(clean_value.as_bytes().chunks(2)) {
+                *byte = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .ok_or_else(|| FluxError::invalid_input("Invalid hex characters"))?;
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Fill `buffer` with `decode`, and wipe what a late error leaves in it.
+    fn wipe_on_error<T>(
+        buffer: &mut [u8],
+        decode: impl FnOnce(&mut [u8]) -> Result<T>,
+    ) -> Result<T> {
+        decode(&mut *buffer).inspect_err(|_| buffer.zeroize())
     }
 
     /// Decode PEM format data
@@ -277,6 +286,57 @@ pub fn load_env_secret_with_format(var_name: &str, format: SecretFormat) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MARKER: &[u8] = b"FLUX-SECRET-MARKER";
+
+    #[test]
+    fn test_an_error_wipes_the_bytes_decoded_so_far() {
+        let mut buffer = [0; MARKER.len()];
+        let result = EnvSecret::wipe_on_error(&mut buffer, |buffer| {
+            buffer.copy_from_slice(MARKER);
+            Err::<(), _>(FluxError::invalid_input("late error"))
+        });
+        assert!(result.is_err());
+        assert_eq!(buffer, [0; MARKER.len()]);
+
+        let result = EnvSecret::wipe_on_error(&mut buffer, |buffer| {
+            buffer.copy_from_slice(MARKER);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(buffer, MARKER);
+    }
+
+    #[test]
+    fn test_late_invalid_symbols_are_errors() {
+        let hex_value = hex::encode(MARKER);
+        for tail in ["zz", "é"] {
+            let error = EnvSecret::decode_hex(&format!("{hex_value}{tail}")).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid input: Invalid hex characters");
+        }
+        assert_eq!(EnvSecret::decode_hex(&hex_value).unwrap(), MARKER);
+
+        // The marker's 18 bytes encode without padding.
+        let base64_value = "RkxVWC1TRUNSRVQtTUFSS0VS";
+        let error = EnvSecret::decode_base64(&format!("{base64_value}!!!!")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid input: Invalid base64: Invalid symbol 33, offset 24."
+        );
+        assert_eq!(EnvSecret::decode_base64(base64_value).unwrap(), MARKER);
+    }
+
+    #[test]
+    fn test_invalid_utf8_is_an_error() {
+        let secret = EnvSecret::new([MARKER, b"\xff"].concat(), SecretFormat::Raw, String::new());
+        assert_eq!(
+            secret.as_string().unwrap_err().to_string(),
+            "Invalid input: Secret contains invalid UTF-8: \
+             invalid utf-8 sequence of 1 bytes from index 18"
+        );
+        assert!(secret.as_private_key().is_err());
+        assert!(secret.as_public_key().is_err());
+    }
 
     #[test]
     fn test_format_detection() {
