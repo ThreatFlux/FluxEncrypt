@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CLI's `--config` option selects the configuration file. It was accepted
   and ignored.
 - The settings that `config set` stores are now defaults for the other commands;
-  before, nothing read them. Flags and the key environment variables win.
+  before, nothing read them. Flags win over the key environment variables, which
+  win over the file. `verify` does not read those variables.
   Check an existing file with `config show`: files written by earlier versions
   contain `continue_on_error: true`, which now takes effect. New files store
   `false`, which matches the batch commands.
@@ -20,14 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the command. `config set` no longer replaces a file that it cannot parse with
   defaults, and limits `default_chunk_size` to the 1 MiB that v2 accepts.
 - `BatchProcessor::sequential` stops at the first failed file when
-  `continue_on_error` is false. It went on and reported success.
+  `continue_on_error` is false. It went on and reported success. The error names
+  the file.
+- `BatchProcessor` and legacy RSA batches refuse to start when two outputs share a
+  path or an output would replace an input. They overwrote the file and reported
+  success. V2 batches already refused.
 - `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
   second prime modulo the first. It returned the first prime.
 - `EnvSecret` also zeroizes the original value that it keeps, not only the
-  decoded bytes.
+  decoded bytes. A secret that fails to decode, or is not UTF-8, leaves no copy
+  behind.
 
 ### Changed
 
+- The batch and stream commands read `FLUXENCRYPT_PUBLIC_KEY` or
+  `FLUXENCRYPT_PRIVATE_KEY` when `--key` is not given, as `encrypt` and `decrypt`
+  do.
 - `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
   can override a stored setting.
 

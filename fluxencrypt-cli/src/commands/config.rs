@@ -1,6 +1,9 @@
 //! Config command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{
+    CommandResult,
+    v2::{self, PrivateKeyInput, PublicKeyInput},
+};
 use clap::{Args, Subcommand};
 use colored::*;
 use serde::{Deserialize, Serialize};
@@ -86,18 +89,12 @@ pub struct Settings {
 impl Settings {
     /// Read and validate the file named by `--config`, or the one in the user's
     /// configuration directory if there is one.
-    pub fn load(explicit: Option<&str>) -> anyhow::Result<Self> {
+    pub fn load(explicit: Option<&str>, quiet: bool) -> anyhow::Result<Self> {
         let path = get_config_path(explicit);
         if explicit.is_none() && dirs::config_dir().is_none() {
             // The fallback file lies in the working directory, where someone
             // else may have placed it. It must not choose a recipient key.
-            if path.exists() {
-                eprintln!(
-                    "{} Ignoring {}; pass --config to use it",
-                    "⚠".yellow(),
-                    path.display()
-                );
-            }
+            warn_ignored(&path, quiet);
             return Ok(Self::default());
         }
         let mut config = match read_config(&path)? {
@@ -127,12 +124,18 @@ impl Settings {
         key_or_env(flag, "FLUXENCRYPT_PRIVATE_KEY", || self.private_key())
     }
 
-    pub fn required_public_key(&self, flag: Option<String>) -> anyhow::Result<String> {
-        required(flag.or_else(|| self.public_key()), "--key", "public_key")
+    /// Load the public key that the flag, the environment or the file selects.
+    pub fn required_public_key(&self, flag: Option<String>) -> anyhow::Result<PublicKeyInput> {
+        let path = self.public_key_or_env(flag);
+        let key = v2::selected_public_key(path.as_deref())?;
+        required(key, "--key or set FLUXENCRYPT_PUBLIC_KEY", "public_key")
     }
 
-    pub fn required_private_key(&self, flag: Option<String>) -> anyhow::Result<String> {
-        required(flag.or_else(|| self.private_key()), "--key", "private_key")
+    /// Load the private key that the flag, the environment or the file selects.
+    pub fn required_private_key(&self, flag: Option<String>) -> anyhow::Result<PrivateKeyInput> {
+        let path = self.private_key_or_env(flag);
+        let key = v2::selected_private_key(path.as_deref())?;
+        required(key, "--key or set FLUXENCRYPT_PRIVATE_KEY", "private_key")
     }
 
     pub fn required_output_dir(&self, flag: Option<String>) -> anyhow::Result<String> {
@@ -184,6 +187,16 @@ impl Settings {
     }
 }
 
+fn warn_ignored(path: &Path, quiet: bool) {
+    if path.exists() && !quiet {
+        eprintln!(
+            "{} Ignoring {}; pass --config to use it",
+            "⚠".yellow(),
+            path.display()
+        );
+    }
+}
+
 /// Name each stored value in the log, because it can choose a key or skip files.
 fn applied<T: std::fmt::Display>(key: &str, value: Option<T>) -> Option<T> {
     if let Some(value) = &value {
@@ -203,10 +216,10 @@ fn key_or_env(
     stored()
 }
 
-fn required(value: Option<String>, flag: &str, key: &str) -> anyhow::Result<String> {
+fn required<T>(value: Option<T>, source: &str, key: &str) -> anyhow::Result<T> {
     value.ok_or_else(|| {
         anyhow::anyhow!(
-            "Missing {flag}; pass it or store a default with 'config set default_{key} <PATH>'"
+            "Missing value: pass {source}, or store a default with 'config set default_{key} <PATH>'"
         )
     })
 }

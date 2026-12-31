@@ -1,6 +1,10 @@
 //! Batch command implementations.
 
-use crate::commands::{CommandResult, config::Settings};
+use crate::commands::{
+    CommandResult,
+    config::Settings,
+    v2::{PrivateKeyInput, PublicKeyInput},
+};
 
 // Type alias for complex progress callback type
 type ProgressCallback = Box<dyn Fn(u64, u64) + Send + Sync>;
@@ -29,7 +33,7 @@ pub struct BatchEncryptCommand {
     #[arg(short, long)]
     output_dir: Option<String>,
 
-    /// Public key file path (default: default_public_key setting)
+    /// Public key file path (default: FLUXENCRYPT_PUBLIC_KEY env var, then default_public_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -72,7 +76,7 @@ pub struct BatchDecryptCommand {
     #[arg(short, long)]
     output_dir: Option<String>,
 
-    /// Private key file path (default: default_private_key setting)
+    /// Private key file path (default: FLUXENCRYPT_PRIVATE_KEY env var, then default_private_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -149,23 +153,21 @@ batch_options!(BatchDecryptCommand);
 pub fn execute_encrypt(mut cmd: BatchEncryptCommand, settings: &Settings) -> CommandResult {
     let key = settings.required_public_key(cmd.key.take())?;
     let options = cmd.options(settings)?;
-    let key_data = match crate::commands::v2::selected_public_key(Some(&key))? {
-        Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
-            return execute_v2_encrypt(&options, key, &cmd.recipients);
-        }
-        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => bytes,
-        None => return Err(anyhow::anyhow!("Public key is required")),
-    };
-    if !cmd.recipients.is_empty() {
-        return Err(anyhow::anyhow!(
+    match key {
+        PublicKeyInput::V2(key) => execute_v2_encrypt(&options, key, &cmd.recipients),
+        PublicKeyInput::Legacy(_) if !cmd.recipients.is_empty() => Err(anyhow::anyhow!(
             "Additional recipients require a v2 primary public key"
-        ));
+        )),
+        PublicKeyInput::Legacy(key_data) => execute_legacy_encrypt(&options, &key_data),
     }
+}
+
+fn execute_legacy_encrypt(options: &BatchOptions, key_data: &[u8]) -> CommandResult {
     println!("{} Starting batch encryption...", "⚡".yellow().bold());
     let start_time = Instant::now();
 
     // Load key and find files
-    let public_key = load_public_key(&key_data)
+    let public_key = load_public_key(key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))?;
     let input_files = prepare_input_files(
         &options.input_dir,
@@ -174,7 +176,7 @@ pub fn execute_encrypt(mut cmd: BatchEncryptCommand, settings: &Settings) -> Com
     )?;
 
     // Create processor and configuration
-    let (processor, batch_config) = create_batch_processor_and_config(&options);
+    let (processor, batch_config) = create_batch_processor_and_config(options);
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
@@ -191,44 +193,35 @@ pub fn execute_encrypt(mut cmd: BatchEncryptCommand, settings: &Settings) -> Com
 
     main_pb.finish_with_message("Encryption completed");
     display_batch_results("Encryption", &result, start_time.elapsed());
-    check_stored_continue(&options, &result)
+    check_stored_continue(options, &result)
 }
 
 pub fn execute_decrypt(mut cmd: BatchDecryptCommand, settings: &Settings) -> CommandResult {
     let key = settings.required_private_key(cmd.key.take())?;
     let options = cmd.options(settings)?;
-    let key_data = match crate::commands::v2::selected_private_key(Some(&key))? {
-        Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
-            return execute_v2_decrypt(&options, key);
-        }
-        Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => bytes,
-        None => return Err(anyhow::anyhow!("Private key is required")),
-    };
+    match key {
+        PrivateKeyInput::V2(key) => execute_v2_decrypt(&options, key),
+        PrivateKeyInput::Legacy(key_data) => execute_legacy_decrypt(&options, &key_data),
+    }
+}
+
+fn execute_legacy_decrypt(options: &BatchOptions, key_data: &[u8]) -> CommandResult {
     println!("{} Starting batch decryption...", "⚡".yellow().bold());
     let start_time = Instant::now();
 
     // Load key and find files
-    let private_key = load_private_key(&key_data)
+    let private_key = load_private_key(key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
     let input_files = prepare_decrypt_input_files(
         &options.input_dir,
         options.pattern.as_deref(),
         options.recursive,
     )?;
-    let mut eligible_files = Vec::with_capacity(input_files.len());
-    let mut rejected_files = Vec::new();
-    for path in input_files {
-        match crate::commands::v2::reject_v2_file(&path) {
-            Ok(()) => eligible_files.push(path),
-            Err(error) if options.continue_on_error => {
-                rejected_files.push((path, error.to_string()));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let (eligible_files, rejected_files) =
+        split_legacy_inputs(input_files, options.continue_on_error)?;
 
     // Create processor and configuration
-    let (processor, batch_config) = create_batch_processor_and_config(&options);
+    let (processor, batch_config) = create_batch_processor_and_config(options);
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
@@ -246,7 +239,27 @@ pub fn execute_decrypt(mut cmd: BatchDecryptCommand, settings: &Settings) -> Com
 
     main_pb.finish_with_message("Decryption completed");
     display_batch_results("Decryption", &result, start_time.elapsed());
-    check_stored_continue(&options, &result)
+    check_stored_continue(options, &result)
+}
+
+/// Files that failed, with the reason.
+type FailedFiles = Vec<(PathBuf, String)>;
+
+/// Separate the files that a legacy key cannot open, or fail on the first one.
+fn split_legacy_inputs(
+    input_files: Vec<PathBuf>,
+    continue_on_error: bool,
+) -> anyhow::Result<(Vec<PathBuf>, FailedFiles)> {
+    let mut eligible_files = Vec::with_capacity(input_files.len());
+    let mut rejected_files = Vec::new();
+    for path in input_files {
+        match crate::commands::v2::reject_v2_file(&path) {
+            Ok(()) => eligible_files.push(path),
+            Err(error) if continue_on_error => rejected_files.push((path, error.to_string())),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((eligible_files, rejected_files))
 }
 
 fn execute_v2_encrypt(
@@ -255,12 +268,7 @@ fn execute_v2_encrypt(
     additional: &[String],
 ) -> CommandResult {
     let start = Instant::now();
-    let mut recipients = vec![key];
-    for path in additional {
-        let recipient = crate::commands::v2::public_key(Some(path))?
-            .ok_or_else(|| anyhow::anyhow!("Expected a v2 public recipient key: {path}"))?;
-        recipients.push(recipient);
-    }
+    let recipients = crate::commands::encrypt::v2_recipients(key, additional)?;
     let files = prepare_input_files(
         &options.input_dir,
         options.pattern.as_deref(),

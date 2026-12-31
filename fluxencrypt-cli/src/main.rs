@@ -78,7 +78,7 @@ fn main() {
     // the other commands reject.
     let settings = match cli.command {
         Commands::Config(_) => Ok(config::Settings::default()),
-        _ => config::Settings::load(cli.config.as_deref()),
+        _ => config::Settings::load(cli.config.as_deref(), cli.quiet),
     };
     let settings = settings.map(|settings| settings.quieted(cli.quiet));
     let verbose = cli.verbose || settings.as_ref().is_ok_and(|settings| settings.verbose());

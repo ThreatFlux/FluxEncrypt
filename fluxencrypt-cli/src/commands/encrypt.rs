@@ -146,7 +146,7 @@ fn encrypt_v2_blob(
     Ok(())
 }
 
-fn v2_recipients(
+pub fn v2_recipients(
     primary: RecipientPublicKey,
     paths: &[String],
 ) -> anyhow::Result<Vec<RecipientPublicKey>> {

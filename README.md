@@ -262,7 +262,7 @@ fluxencrypt-cli batch-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./sha
 fluxencrypt-cli stream-encrypt --key ./keys/fluxencrypt_key.pub --recipient ./share-keys/fluxencrypt_key.pub --input large-file.bin --output large-file.bin.fxe
 ```
 
-`encrypt` and `decrypt` read `FLUXENCRYPT_PUBLIC_KEY` and `FLUXENCRYPT_PRIVATE_KEY` when `--key` is not given. Each may hold the key itself or a path to it. The other commands are `batch-decrypt`, `stream-decrypt`, `info`, `verify`, `benchmark` and `config`; run `fluxencrypt-cli <command> --help` for their flags.
+`encrypt`, `batch-encrypt` and `stream-encrypt` read `FLUXENCRYPT_PUBLIC_KEY` when `--key` is not given; `decrypt`, `batch-decrypt` and `stream-decrypt` read `FLUXENCRYPT_PRIVATE_KEY`. Each may hold the key itself or a path to it. The commands not shown above are `batch-decrypt`, `stream-decrypt`, `info`, `verify`, `benchmark` and `config`; run `fluxencrypt-cli <command> --help` for their flags.
 
 `config set` stores defaults for the other commands in a JSON file in your configuration directory (`~/.config/fluxencrypt/config.json` on Linux). `--config <FILE>` selects another file, for the `config` command and for all others:
 
@@ -284,7 +284,7 @@ fluxencrypt-cli --config ./project.json config set default_output_dir ./encrypte
 | `preserve_structure` | The opposite of `--flatten[=true\|false]` of the batch commands |
 | `verbose` | `--verbose`; `--quiet` overrides it |
 
-Flags win over environment variables, which win over the file. Each stored value that a command uses is named on standard error, unless `--quiet` is set. `config set` stores absolute paths; a relative path written into the file by hand is read from the file's own directory. An unreadable file, an unknown setting or an invalid value stops the command. Where the system reports no configuration directory, as in the scratch container, only the `config` command uses `.fluxencrypt-config.json` in the working directory on its own; name the file with `--config` for the others.
+Flags win over the key environment variables, which win over the file. `verify` does not read those variables; it uses `--key` or the stored key. Each stored value that a command uses is named on standard error, unless `--quiet` is set. `config set` stores absolute paths; a relative path written into the file by hand is read from the file's own directory. An unreadable file, an unknown setting or an invalid value stops the command. Where the system reports no configuration directory, as in the scratch container, only the `config` command uses `.fluxencrypt-config.json` in the working directory on its own; name the file with `--config` for the others.
 
 V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a protected key store or restricted filesystem permissions. V2 decryption with `--output` never overwrites an existing file, whether the input is a binary envelope or base64 text. Surrounding whitespace in base64 input counts toward the encoded-size limit. `verify` with a private key checks the authenticated terminal record unless `--structure-only` is set; that flag checks only the header and skips content authentication even when a key is supplied. A stream reader may receive authenticated records before whole-stream completion and must discard them if the operation later returns an error. See [v2 wire format and threat model](docs/security/v2-encryption.md).
 
