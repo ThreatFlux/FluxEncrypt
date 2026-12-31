@@ -1,6 +1,6 @@
 //! Batch command implementations.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 
 // Type alias for complex progress callback type
 type ProgressCallback = Box<dyn Fn(u64, u64) + Send + Sync>;
@@ -10,7 +10,7 @@ use fluxencrypt::{
     RecipientPrivateKey, RecipientPublicKey, V2Cipher,
     config::Config,
     keys::parsing::KeyParser,
-    stream::batch::{BatchConfig, BatchProcessor},
+    stream::batch::{BatchConfig, BatchProcessor, BatchResult},
 };
 use glob::glob;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -25,19 +25,19 @@ pub struct BatchEncryptCommand {
     #[arg(short, long)]
     input_dir: String,
 
-    /// Output directory for encrypted files
+    /// Output directory for encrypted files (default: default_output_dir setting)
     #[arg(short, long)]
-    output_dir: String,
+    output_dir: Option<String>,
 
-    /// Public key file path
+    /// Public key file path (default: default_public_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
     /// Additional v2 public recipient key; may be repeated
     #[arg(long = "recipient")]
     recipients: Vec<String>,
 
-    /// File pattern to match (e.g., "*.txt", "*.json")
+    /// Text that file names must contain, e.g. ".txt" (default: default_pattern setting, then all files)
     #[arg(short, long)]
     pattern: Option<String>,
 
@@ -45,11 +45,11 @@ pub struct BatchEncryptCommand {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Continue processing on error
-    #[arg(long)]
-    continue_on_error: bool,
+    /// Continue processing on error (default: continue_on_error setting, then false)
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    continue_on_error: Option<bool>,
 
-    /// Maximum number of parallel operations
+    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting
     #[arg(long)]
     max_parallel: Option<usize>,
 
@@ -57,9 +57,9 @@ pub struct BatchEncryptCommand {
     #[arg(long)]
     output_pattern: Option<String>,
 
-    /// Don't preserve directory structure in output
-    #[arg(long)]
-    flatten: bool,
+    /// Don't preserve directory structure in output (default: opposite of the preserve_structure setting)
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    flatten: Option<bool>,
 }
 
 #[derive(Args)]
@@ -68,15 +68,15 @@ pub struct BatchDecryptCommand {
     #[arg(short, long)]
     input_dir: String,
 
-    /// Output directory for decrypted files
+    /// Output directory for decrypted files (default: default_output_dir setting)
     #[arg(short, long)]
-    output_dir: String,
+    output_dir: Option<String>,
 
-    /// Private key file path
+    /// Private key file path (default: default_private_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
-    /// File pattern to match (e.g., "*.enc")
+    /// Text that file names must contain, e.g. ".enc" (default: default_pattern setting, then all files)
     #[arg(short, long)]
     pattern: Option<String>,
 
@@ -84,11 +84,11 @@ pub struct BatchDecryptCommand {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Continue processing on error
-    #[arg(long)]
-    continue_on_error: bool,
+    /// Continue processing on error (default: continue_on_error setting, then false)
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    continue_on_error: Option<bool>,
 
-    /// Maximum number of parallel operations
+    /// Maximum number of parallel operations; above 1, overrides the use_parallel setting
     #[arg(long)]
     max_parallel: Option<usize>,
 
@@ -96,15 +96,62 @@ pub struct BatchDecryptCommand {
     #[arg(long)]
     output_pattern: Option<String>,
 
-    /// Don't preserve directory structure in output
-    #[arg(long)]
+    /// Don't preserve directory structure in output (default: opposite of the preserve_structure setting)
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    flatten: Option<bool>,
+}
+
+/// Batch arguments after stored settings filled in what the flags left out.
+struct BatchOptions {
+    input_dir: String,
+    output_dir: String,
+    pattern: Option<String>,
+    recursive: bool,
+    continue_on_error: bool,
+    /// Whether only the stored setting, not the flag, asked to continue.
+    continue_is_stored: bool,
+    parallel: bool,
+    max_parallel: Option<usize>,
+    output_pattern: Option<String>,
     flatten: bool,
 }
 
-pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_public_key(Some(&cmd.key))? {
+/// Define `options` for a batch command, which both carry the same arguments.
+macro_rules! batch_options {
+    ($command:ty) => {
+        impl $command {
+            fn options(&self, settings: &Settings) -> anyhow::Result<BatchOptions> {
+                Ok(BatchOptions {
+                    input_dir: self.input_dir.clone(),
+                    output_dir: settings.required_output_dir(self.output_dir.clone())?,
+                    pattern: self.pattern.clone().or_else(|| settings.pattern()),
+                    recursive: self.recursive,
+                    continue_on_error: self
+                        .continue_on_error
+                        .unwrap_or_else(|| settings.continue_on_error()),
+                    continue_is_stored: self.continue_on_error.is_none(),
+                    parallel: self.max_parallel.is_some_and(|limit| limit > 1)
+                        || settings.use_parallel(),
+                    max_parallel: self.max_parallel,
+                    output_pattern: self.output_pattern.clone(),
+                    flatten: self
+                        .flatten
+                        .unwrap_or_else(|| !settings.preserve_structure()),
+                })
+            }
+        }
+    };
+}
+
+batch_options!(BatchEncryptCommand);
+batch_options!(BatchDecryptCommand);
+
+pub fn execute_encrypt(mut cmd: BatchEncryptCommand, settings: &Settings) -> CommandResult {
+    let key = settings.required_public_key(cmd.key.take())?;
+    let options = cmd.options(settings)?;
+    let key_data = match crate::commands::v2::selected_public_key(Some(&key))? {
         Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
-            return execute_v2_encrypt(cmd, key);
+            return execute_v2_encrypt(&options, key, &cmd.recipients);
         }
         Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => bytes,
         None => return Err(anyhow::anyhow!("Public key is required")),
@@ -120,10 +167,14 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
     // Load key and find files
     let public_key = load_public_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))?;
-    let input_files = prepare_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let input_files = prepare_input_files(
+        &options.input_dir,
+        options.pattern.as_deref(),
+        options.recursive,
+    )?;
 
     // Create processor and configuration
-    let (processor, batch_config) = create_batch_processor_and_config(&cmd);
+    let (processor, batch_config) = create_batch_processor_and_config(&options);
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
@@ -132,7 +183,7 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
     // Process files
     let result = processor.encrypt_files(
         &input_files,
-        cmd.output_dir.as_str().into(),
+        options.output_dir.as_str().into(),
         &public_key,
         &batch_config,
         Some(progress_callback),
@@ -140,13 +191,15 @@ pub fn execute_encrypt(cmd: BatchEncryptCommand) -> CommandResult {
 
     main_pb.finish_with_message("Encryption completed");
     display_batch_results("Encryption", &result, start_time.elapsed());
-    Ok(())
+    check_stored_continue(&options, &result)
 }
 
-pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_private_key(Some(&cmd.key))? {
+pub fn execute_decrypt(mut cmd: BatchDecryptCommand, settings: &Settings) -> CommandResult {
+    let key = settings.required_private_key(cmd.key.take())?;
+    let options = cmd.options(settings)?;
+    let key_data = match crate::commands::v2::selected_private_key(Some(&key))? {
         Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
-            return execute_v2_decrypt(cmd, key);
+            return execute_v2_decrypt(&options, key);
         }
         Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => bytes,
         None => return Err(anyhow::anyhow!("Private key is required")),
@@ -157,14 +210,17 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
     // Load key and find files
     let private_key = load_private_key(&key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
-    let input_files =
-        prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let input_files = prepare_decrypt_input_files(
+        &options.input_dir,
+        options.pattern.as_deref(),
+        options.recursive,
+    )?;
     let mut eligible_files = Vec::with_capacity(input_files.len());
     let mut rejected_files = Vec::new();
     for path in input_files {
         match crate::commands::v2::reject_v2_file(&path) {
             Ok(()) => eligible_files.push(path),
-            Err(error) if cmd.continue_on_error => {
+            Err(error) if options.continue_on_error => {
                 rejected_files.push((path, error.to_string()));
             }
             Err(error) => return Err(error),
@@ -172,7 +228,7 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
     }
 
     // Create processor and configuration
-    let (processor, batch_config) = create_decrypt_batch_processor_and_config(&cmd);
+    let (processor, batch_config) = create_batch_processor_and_config(&options);
 
     // Setup progress tracking
     let (main_pb, progress_callback) =
@@ -181,7 +237,7 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
     // Process files
     let mut result = processor.decrypt_files(
         &eligible_files,
-        cmd.output_dir.as_str().into(),
+        options.output_dir.as_str().into(),
         &private_key,
         &batch_config,
         Some(progress_callback),
@@ -190,52 +246,58 @@ pub fn execute_decrypt(cmd: BatchDecryptCommand) -> CommandResult {
 
     main_pb.finish_with_message("Decryption completed");
     display_batch_results("Decryption", &result, start_time.elapsed());
-    Ok(())
+    check_stored_continue(&options, &result)
 }
 
-fn execute_v2_encrypt(cmd: BatchEncryptCommand, key: RecipientPublicKey) -> CommandResult {
+fn execute_v2_encrypt(
+    options: &BatchOptions,
+    key: RecipientPublicKey,
+    additional: &[String],
+) -> CommandResult {
     let start = Instant::now();
     let mut recipients = vec![key];
-    for path in &cmd.recipients {
+    for path in additional {
         let recipient = crate::commands::v2::public_key(Some(path))?
             .ok_or_else(|| anyhow::anyhow!("Expected a v2 public recipient key: {path}"))?;
         recipients.push(recipient);
     }
-    let files = prepare_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let files = prepare_input_files(
+        &options.input_dir,
+        options.pattern.as_deref(),
+        options.recursive,
+    )?;
     let paths = v2_paths(
         &files,
-        &cmd.input_dir,
-        &cmd.output_dir,
-        cmd.output_pattern.as_deref(),
-        cmd.flatten,
+        &options.input_dir,
+        &options.output_dir,
+        options.output_pattern.as_deref(),
+        options.flatten,
         true,
     )?;
-    let results = v2_process(
-        &paths,
-        cmd.max_parallel,
-        cmd.continue_on_error,
-        |input, output| Ok(V2Cipher::default().encrypt_file(&recipients, input, output)?),
-    )?;
+    let results = v2_process(&paths, options, |input, output| {
+        Ok(V2Cipher::default().encrypt_file(&recipients, input, output)?)
+    })?;
     finish_v2_batch("Encryption", results, start.elapsed())
 }
 
-fn execute_v2_decrypt(cmd: BatchDecryptCommand, key: RecipientPrivateKey) -> CommandResult {
+fn execute_v2_decrypt(options: &BatchOptions, key: RecipientPrivateKey) -> CommandResult {
     let start = Instant::now();
-    let files = prepare_decrypt_input_files(&cmd.input_dir, cmd.pattern.as_deref(), cmd.recursive)?;
+    let files = prepare_decrypt_input_files(
+        &options.input_dir,
+        options.pattern.as_deref(),
+        options.recursive,
+    )?;
     let paths = v2_paths(
         &files,
-        &cmd.input_dir,
-        &cmd.output_dir,
-        cmd.output_pattern.as_deref(),
-        cmd.flatten,
+        &options.input_dir,
+        &options.output_dir,
+        options.output_pattern.as_deref(),
+        options.flatten,
         false,
     )?;
-    let results = v2_process(
-        &paths,
-        cmd.max_parallel,
-        cmd.continue_on_error,
-        |input, output| Ok(V2Cipher::default().decrypt_file(&key, input, output)?),
-    )?;
+    let results = v2_process(&paths, options, |input, output| {
+        Ok(V2Cipher::default().decrypt_file(&key, input, output)?)
+    })?;
     finish_v2_batch("Decryption", results, start.elapsed())
 }
 
@@ -243,18 +305,22 @@ type V2FileResult = (PathBuf, anyhow::Result<u64>);
 
 fn v2_process<F>(
     paths: &[(PathBuf, PathBuf)],
-    max_parallel: Option<usize>,
-    continue_on_error: bool,
+    options: &BatchOptions,
     run: F,
 ) -> anyhow::Result<Vec<V2FileResult>>
 where
     F: Fn(&Path, &Path) -> anyhow::Result<u64> + Sync + Send,
 {
+    let BatchOptions {
+        continue_on_error,
+        max_parallel,
+        ..
+    } = *options;
     if max_parallel == Some(0) {
         return Err(anyhow::anyhow!("--max-parallel must be greater than zero"));
     }
     #[cfg(feature = "parallel")]
-    if continue_on_error && paths.len() > 1 {
+    if options.parallel && continue_on_error && paths.len() > 1 {
         use rayon::prelude::*;
         let process = || {
             paths
@@ -317,7 +383,7 @@ fn finish_v2_batch(
         }
     }
     let failure_count = failed_files.len();
-    let summary = fluxencrypt::stream::batch::BatchResult {
+    let summary = BatchResult {
         processed_count,
         total_bytes,
         failed_files,
@@ -518,11 +584,7 @@ fn matches_pattern(path: &Path, pattern: Option<&str>) -> bool {
     }
 }
 
-fn display_batch_results(
-    operation: &str,
-    result: &fluxencrypt::stream::batch::BatchResult,
-    elapsed: std::time::Duration,
-) {
+fn display_batch_results(operation: &str, result: &BatchResult, elapsed: std::time::Duration) {
     display_summary_stats(operation, result, elapsed);
     display_throughput_if_applicable(result, elapsed);
     display_failed_files_if_any(&result.failed_files);
@@ -530,11 +592,7 @@ fn display_batch_results(
 }
 
 /// Display summary statistics for batch operation
-fn display_summary_stats(
-    operation: &str,
-    result: &fluxencrypt::stream::batch::BatchResult,
-    elapsed: std::time::Duration,
-) {
+fn display_summary_stats(operation: &str, result: &BatchResult, elapsed: std::time::Duration) {
     println!("\n{} {} Results:", "📊".blue().bold(), operation);
     println!(
         "  {} Files processed: {}",
@@ -554,10 +612,7 @@ fn display_summary_stats(
 }
 
 /// Display throughput information if data was processed
-fn display_throughput_if_applicable(
-    result: &fluxencrypt::stream::batch::BatchResult,
-    elapsed: std::time::Duration,
-) {
+fn display_throughput_if_applicable(result: &BatchResult, elapsed: std::time::Duration) {
     if result.total_bytes > 0 && elapsed.as_secs_f64() > 0.0 {
         let throughput = result.total_bytes as f64 / elapsed.as_secs_f64();
         println!(
@@ -642,44 +697,33 @@ fn prepare_decrypt_input_files(
     Ok(input_files)
 }
 
-/// Create batch processor and configuration from command arguments
-fn create_batch_processor_and_config(cmd: &BatchEncryptCommand) -> (BatchProcessor, BatchConfig) {
+/// Create batch processor and configuration from the batch options
+fn create_batch_processor_and_config(options: &BatchOptions) -> (BatchProcessor, BatchConfig) {
     let config = Config::default();
-    let processor = if cfg!(feature = "parallel") {
+    let processor = if cfg!(feature = "parallel") && options.parallel {
         BatchProcessor::new(config)
     } else {
         BatchProcessor::sequential(config)
     };
 
     let batch_config = BatchConfig {
-        continue_on_error: cmd.continue_on_error,
-        max_parallel: cmd.max_parallel,
-        output_pattern: cmd.output_pattern.clone(),
-        preserve_structure: !cmd.flatten,
+        continue_on_error: options.continue_on_error,
+        max_parallel: options.max_parallel,
+        output_pattern: options.output_pattern.clone(),
+        preserve_structure: !options.flatten,
     };
 
     (processor, batch_config)
 }
 
-/// Create batch processor and configuration from decrypt command arguments
-fn create_decrypt_batch_processor_and_config(
-    cmd: &BatchDecryptCommand,
-) -> (BatchProcessor, BatchConfig) {
-    let config = Config::default();
-    let processor = if cfg!(feature = "parallel") {
-        BatchProcessor::new(config)
-    } else {
-        BatchProcessor::sequential(config)
-    };
-
-    let batch_config = BatchConfig {
-        continue_on_error: cmd.continue_on_error,
-        max_parallel: cmd.max_parallel,
-        output_pattern: cmd.output_pattern.clone(),
-        preserve_structure: !cmd.flatten,
-    };
-
-    (processor, batch_config)
+/// A stored continue_on_error must not hide failures from a caller that never
+/// asked for it. With the flag, legacy batches keep reporting success.
+fn check_stored_continue(options: &BatchOptions, result: &BatchResult) -> CommandResult {
+    let failures = result.failed_files.len();
+    if options.continue_is_stored && failures > 0 {
+        return Err(anyhow::anyhow!("{failures} batch files failed"));
+    }
+    Ok(())
 }
 
 /// Setup progress bar and callback for file processing

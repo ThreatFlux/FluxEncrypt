@@ -9,10 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The CLI's `--config` option selects the configuration file. It was accepted
+  and ignored.
+- The settings that `config set` stores are now defaults for the other commands;
+  before, nothing read them. Flags and the key environment variables win.
+  Check an existing file with `config show`: files written by earlier versions
+  contain `continue_on_error: true`, which now takes effect. New files store
+  `false`, which matches the batch commands.
+- An unreadable configuration file, an unknown setting or an invalid value stops
+  the command. `config set` no longer replaces a file that it cannot parse with
+  defaults, and limits `default_chunk_size` to the 1 MiB that v2 accepts.
+- `BatchProcessor::sequential` stops at the first failed file when
+  `continue_on_error` is false. It went on and reported success.
 - `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
   second prime modulo the first. It returned the first prime.
 - `EnvSecret` also zeroizes the original value that it keeps, not only the
   decoded bytes.
+
+### Changed
+
+- `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
+  can override a stored setting.
 
 ## [0.10.0]
 

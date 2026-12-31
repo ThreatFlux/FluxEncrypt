@@ -1,6 +1,6 @@
 //! Stream command implementations.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use clap::Args;
 use colored::*;
 use fluxencrypt::{V2Cipher, config::Config, keys::parsing::KeyParser, stream::FileStreamCipher};
@@ -20,17 +20,18 @@ pub struct StreamEncryptCommand {
     #[arg(short, long)]
     output: String,
 
-    /// Public key file path
+    /// Public key file path (default: default_public_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
     /// Additional v2 public recipient key; may be repeated
     #[arg(long = "recipient")]
     recipients: Vec<String>,
 
-    /// Chunk size in bytes (default: 1MB)
-    #[arg(long, default_value = "1048576")]
-    chunk_size: usize,
+    /// V2 chunk size in bytes, at most 1048576 (default: default_chunk_size setting, then 1048576).
+    /// Legacy RSA streams always use 65536
+    #[arg(long)]
+    chunk_size: Option<usize>,
 
     /// Show detailed progress information
     #[arg(long)]
@@ -47,11 +48,11 @@ pub struct StreamDecryptCommand {
     #[arg(short, long)]
     output: String,
 
-    /// Private key file path
+    /// Private key file path (default: default_private_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
-    /// Chunk size in bytes (default: 1MB)
+    /// Has no effect; the encrypted file records its own chunk size
     #[arg(long, default_value = "1048576")]
     chunk_size: usize,
 
@@ -60,8 +61,10 @@ pub struct StreamDecryptCommand {
     verbose: bool,
 }
 
-pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_public_key(Some(&cmd.key))? {
+pub fn execute_encrypt(mut cmd: StreamEncryptCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    let key = settings.required_public_key(cmd.key.take())?;
+    let key_data = match crate::commands::v2::selected_public_key(Some(&key))? {
         Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
             validate_stream_input(&cmd.input)?;
             let mut recipients = vec![key];
@@ -71,7 +74,7 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
                 recipients.push(recipient);
             }
             let config = Config::builder()
-                .stream_chunk_size(cmd.chunk_size)
+                .stream_chunk_size(cmd.chunk_size.unwrap_or_else(|| settings.chunk_size()))
                 .build()?;
             let cipher = V2Cipher::new(config);
             let start_time = Instant::now();
@@ -134,8 +137,10 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
     Ok(())
 }
 
-pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_private_key(Some(&cmd.key))? {
+pub fn execute_decrypt(mut cmd: StreamDecryptCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    let key = settings.required_private_key(cmd.key.take())?;
+    let key_data = match crate::commands::v2::selected_private_key(Some(&key))? {
         Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
             validate_stream_input(&cmd.input)?;
             let start_time = Instant::now();
@@ -352,7 +357,7 @@ fn print_verbose_info_if_enabled(cmd: &StreamEncryptCommand, file_size: u64) {
         println!(
             "{} Chunk size: {}",
             "⚙️".yellow(),
-            format_bytes(cmd.chunk_size as u64).cyan()
+            format_bytes(Config::default().stream_chunk_size as u64).cyan()
         );
     }
 }

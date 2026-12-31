@@ -1,6 +1,6 @@
 //! Benchmark command implementation with modular, secure, and optimized design.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use clap::Args;
 use colored::*;
 use fluxencrypt::{
@@ -120,7 +120,8 @@ impl Drop for SecureTempFiles {
     }
 }
 
-pub fn execute(cmd: BenchmarkCommand) -> CommandResult {
+pub fn execute(mut cmd: BenchmarkCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
     validate_args(&cmd)?;
     print_header(&cmd);
 

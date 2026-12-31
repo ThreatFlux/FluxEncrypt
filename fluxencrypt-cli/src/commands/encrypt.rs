@@ -1,6 +1,6 @@
 //! Encrypt command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
@@ -29,7 +29,7 @@ pub struct EncryptCommand {
     #[arg(short, long)]
     output: Option<String>,
 
-    /// Public key file path (or use FLUXENCRYPT_PUBLIC_KEY env var if not specified)
+    /// Public key file path (default: FLUXENCRYPT_PUBLIC_KEY env var, then default_public_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -50,8 +50,9 @@ pub struct EncryptCommand {
     raw: bool,
 }
 
-pub fn execute(cmd: EncryptCommand) -> CommandResult {
+pub fn execute(mut cmd: EncryptCommand, settings: &Settings) -> CommandResult {
     validate_arguments(&cmd)?;
+    cmd.key = settings.public_key_or_env(cmd.key);
 
     let key_input = crate::commands::v2::selected_public_key(cmd.key.as_deref())?;
     let public_key = match key_input {

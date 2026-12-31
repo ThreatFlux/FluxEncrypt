@@ -1,6 +1,6 @@
 //! Decrypt command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
@@ -21,7 +21,7 @@ pub struct DecryptCommand {
     #[arg(short, long)]
     output: Option<String>,
 
-    /// Private key file path (or use FLUXENCRYPT_PRIVATE_KEY env var if not specified)
+    /// Private key file path (default: FLUXENCRYPT_PRIVATE_KEY env var, then default_private_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -169,8 +169,9 @@ fn write_output(data: &[u8], output: &Option<String>, source_description: &str) 
     Ok(())
 }
 
-pub fn execute(cmd: DecryptCommand) -> CommandResult {
+pub fn execute(mut cmd: DecryptCommand, settings: &Settings) -> CommandResult {
     validate_arguments(&cmd)?;
+    cmd.key = settings.private_key_or_env(cmd.key);
 
     let key_input = crate::commands::v2::selected_private_key(cmd.key.as_deref())?;
     let private_key = match key_input {

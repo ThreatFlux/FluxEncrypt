@@ -282,7 +282,7 @@ impl BatchProcessor {
         &self,
         file_pairs: &[(PathBuf, PathBuf)],
         public_key: &PublicKey,
-        _batch_config: &BatchConfig,
+        batch_config: &BatchConfig,
         progress: Option<ProgressCallback>,
     ) -> BatchOperationResult {
         let mut processed_count = 0;
@@ -299,6 +299,9 @@ impl BatchProcessor {
                     total_bytes += bytes;
                 }
                 Err(e) => {
+                    if !batch_config.continue_on_error {
+                        return Err(e);
+                    }
                     failed_files.push((input_path.clone(), e.to_string()));
                     log::warn!("Failed to encrypt {}: {}", input_path.display(), e);
                 }
@@ -393,7 +396,7 @@ impl BatchProcessor {
         &self,
         file_pairs: &[(PathBuf, PathBuf)],
         private_key: &PrivateKey,
-        _batch_config: &BatchConfig,
+        batch_config: &BatchConfig,
         progress: Option<ProgressCallback>,
     ) -> BatchOperationResult {
         let mut processed_count = 0;
@@ -410,6 +413,9 @@ impl BatchProcessor {
                     total_bytes += bytes;
                 }
                 Err(e) => {
+                    if !batch_config.continue_on_error {
+                        return Err(e);
+                    }
                     failed_files.push((input_path.clone(), e.to_string()));
                     log::warn!("Failed to decrypt {}: {}", input_path.display(), e);
                 }

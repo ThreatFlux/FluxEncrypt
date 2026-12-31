@@ -20,7 +20,6 @@ services:
     - ./keys:/keys:ro
     environment:
     - RUST_LOG=info
-    - FLUX_CONFIG_PATH=/data/config.toml
     command: ["--help"]
     restart: "no"
 
@@ -37,6 +36,5 @@ services:
     - ./keys:/keys:ro
     environment:
     - RUST_LOG=info
-    - FLUX_CONFIG_PATH=/data/config.toml
     command: ["--version"]
     restart: "no"

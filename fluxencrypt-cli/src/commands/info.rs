@@ -1,6 +1,6 @@
 //! Info command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use clap::Args;
 use colored::*;
 use fluxencrypt::keys::parsing::{KeyFormat, KeyParser};
@@ -24,7 +24,8 @@ pub struct InfoCommand {
     show_raw: bool,
 }
 
-pub fn execute(cmd: InfoCommand) -> CommandResult {
+pub fn execute(mut cmd: InfoCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
     println!("{} Analyzing file information...", "ℹ️".blue().bold());
 
     // A v2 file can be arbitrarily large; its bounded header is sufficient

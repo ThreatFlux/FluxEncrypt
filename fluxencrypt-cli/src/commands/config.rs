@@ -35,7 +35,11 @@ pub enum ConfigAction {
     Init,
 }
 
+/// Chunk sizes that v2 streams accept, with the lower bound `config set` uses.
+const CHUNK_SIZES: std::ops::RangeInclusive<usize> = 1024..=1_048_576;
+
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FluxEncryptConfig {
     /// Default public key path
     pub default_public_key: Option<String>,
@@ -65,7 +69,7 @@ impl Default for FluxEncryptConfig {
             default_output_dir: None,
             default_chunk_size: Some(1_048_576), // 1MB
             use_parallel: Some(true),
-            continue_on_error: Some(true),
+            continue_on_error: Some(false),
             default_pattern: None,
             preserve_structure: Some(true),
             verbose: Some(false),
@@ -73,27 +77,190 @@ impl Default for FluxEncryptConfig {
     }
 }
 
-pub fn execute(cmd: ConfigCommand) -> CommandResult {
-    match cmd.action {
-        ConfigAction::Show => show_config(),
-        ConfigAction::Set { key, value } => set_config(&key, &value),
-        ConfigAction::Get { key } => get_config(&key),
-        ConfigAction::Reset => reset_config(),
-        ConfigAction::Init => init_config(),
+/// Stored settings that apply where the command line gives no value.
+#[derive(Default)]
+pub struct Settings {
+    config: FluxEncryptConfig,
+}
+
+impl Settings {
+    /// Read and validate the file named by `--config`, or the one in the user's
+    /// configuration directory if there is one.
+    pub fn load(explicit: Option<&str>) -> anyhow::Result<Self> {
+        let path = get_config_path(explicit);
+        if explicit.is_none() && dirs::config_dir().is_none() {
+            // The fallback file lies in the working directory, where someone
+            // else may have placed it. It must not choose a recipient key.
+            if path.exists() {
+                eprintln!(
+                    "{} Ignoring {}; pass --config to use it",
+                    "⚠".yellow(),
+                    path.display()
+                );
+            }
+            return Ok(Self::default());
+        }
+        let mut config = match read_config(&path)? {
+            Some(config) => config,
+            None if explicit.is_none() => FluxEncryptConfig::default(),
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Configuration file '{}' does not exist",
+                    path.display()
+                ));
+            }
+        };
+        let directory = std::path::absolute(&path)?;
+        let directory = directory.parent().unwrap_or(Path::new("/"));
+        resolve_settings(&mut config, directory)
+            .map_err(|e| anyhow::anyhow!("Invalid config file {}: {}", path.display(), e))?;
+        Ok(Self { config })
+    }
+
+    /// The stored key path, unless a flag or the environment variable names one.
+    pub fn public_key_or_env(&self, flag: Option<String>) -> Option<String> {
+        key_or_env(flag, "FLUXENCRYPT_PUBLIC_KEY", || self.public_key())
+    }
+
+    /// The stored key path, unless a flag or the environment variable names one.
+    pub fn private_key_or_env(&self, flag: Option<String>) -> Option<String> {
+        key_or_env(flag, "FLUXENCRYPT_PRIVATE_KEY", || self.private_key())
+    }
+
+    pub fn required_public_key(&self, flag: Option<String>) -> anyhow::Result<String> {
+        required(flag.or_else(|| self.public_key()), "--key", "public_key")
+    }
+
+    pub fn required_private_key(&self, flag: Option<String>) -> anyhow::Result<String> {
+        required(flag.or_else(|| self.private_key()), "--key", "private_key")
+    }
+
+    pub fn required_output_dir(&self, flag: Option<String>) -> anyhow::Result<String> {
+        let stored = || applied("default_output_dir", self.config.default_output_dir.clone());
+        required(flag.or_else(stored), "--output-dir", "output_dir")
+    }
+
+    pub fn private_key(&self) -> Option<String> {
+        applied(
+            "default_private_key",
+            self.config.default_private_key.clone(),
+        )
+    }
+
+    fn public_key(&self) -> Option<String> {
+        applied("default_public_key", self.config.default_public_key.clone())
+    }
+
+    pub fn pattern(&self) -> Option<String> {
+        applied("default_pattern", self.config.default_pattern.clone())
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        applied("default_chunk_size", self.config.default_chunk_size).unwrap_or(*CHUNK_SIZES.end())
+    }
+
+    pub fn use_parallel(&self) -> bool {
+        applied("use_parallel", self.config.use_parallel).unwrap_or(true)
+    }
+
+    pub fn continue_on_error(&self) -> bool {
+        applied("continue_on_error", self.config.continue_on_error).unwrap_or(false)
+    }
+
+    pub fn preserve_structure(&self) -> bool {
+        applied("preserve_structure", self.config.preserve_structure).unwrap_or(true)
+    }
+
+    pub fn verbose(&self) -> bool {
+        self.config.verbose.unwrap_or(false)
+    }
+
+    /// Let `--quiet` override the stored verbose setting.
+    pub fn quieted(mut self, quiet: bool) -> Self {
+        if quiet {
+            self.config.verbose = None;
+        }
+        self
     }
 }
 
-fn show_config() -> CommandResult {
+/// Name each stored value in the log, because it can choose a key or skip files.
+fn applied<T: std::fmt::Display>(key: &str, value: Option<T>) -> Option<T> {
+    if let Some(value) = &value {
+        log::info!("Configuration file setting: {key} = {value}");
+    }
+    value
+}
+
+fn key_or_env(
+    flag: Option<String>,
+    variable: &str,
+    stored: impl Fn() -> Option<String>,
+) -> Option<String> {
+    if flag.is_some() || std::env::var_os(variable).is_some() {
+        return flag;
+    }
+    stored()
+}
+
+fn required(value: Option<String>, flag: &str, key: &str) -> anyhow::Result<String> {
+    value.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Missing {flag}; pass it or store a default with 'config set default_{key} <PATH>'"
+        )
+    })
+}
+
+/// Reject out-of-range values and make paths independent of the working directory.
+fn resolve_settings(config: &mut FluxEncryptConfig, directory: &Path) -> CommandResult {
+    if let Some(size) = config.default_chunk_size {
+        check_chunk_size(size).map_err(|e| anyhow::anyhow!("default_chunk_size: {e}"))?;
+    }
+    for (key, value) in [
+        ("default_public_key", &mut config.default_public_key),
+        ("default_private_key", &mut config.default_private_key),
+        ("default_output_dir", &mut config.default_output_dir),
+    ] {
+        if let Some(path) = value {
+            *path = resolve_path(directory, path).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_path(directory: &Path, value: &str) -> anyhow::Result<String> {
+    if value.is_empty() {
+        return Err(anyhow::anyhow!("Path cannot be empty"));
+    }
+    directory
+        .join(value)
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("Path is not valid UTF-8: {}", path.display()))
+}
+
+/// Execute the config command on the file named by `--config`, if given.
+pub fn execute(cmd: ConfigCommand, explicit: Option<&str>) -> CommandResult {
+    let config_path = get_config_path(explicit);
+    match cmd.action {
+        ConfigAction::Show => show_config(&config_path),
+        ConfigAction::Set { key, value } => set_config(&config_path, &key, &value),
+        ConfigAction::Get { key } => get_config(&config_path, &key),
+        ConfigAction::Reset => reset_config(&config_path, explicit.is_some()),
+        ConfigAction::Init => init_config(&config_path),
+    }
+}
+
+fn show_config(config_path: &Path) -> CommandResult {
     println!("{} FluxEncrypt Configuration:", "⚙️".blue().bold());
 
-    let config_path = get_config_path();
     if !config_path.exists() {
-        display_no_config_message(&config_path);
+        display_no_config_message(config_path);
         return Ok(());
     }
 
-    let config = load_config()?;
-    display_config_file_path(&config_path);
+    let config = load_config(config_path)?;
+    display_config_file_path(config_path);
     display_all_config_sections(&config);
 
     Ok(())
@@ -195,11 +362,11 @@ fn display_boolean_option(icon: &str, label: &str, value: Option<bool>, color: &
     }
 }
 
-fn set_config(key: &str, value: &str) -> CommandResult {
-    let mut config = load_config().unwrap_or_default();
+fn set_config(config_path: &Path, key: &str, value: &str) -> CommandResult {
+    let mut config = load_config(config_path)?;
 
     update_config_value(&mut config, key, value)?;
-    save_config(&config)?;
+    save_config(config_path, &config)?;
     display_config_set_success(key, value);
 
     Ok(())
@@ -209,14 +376,14 @@ fn update_config_value(config: &mut FluxEncryptConfig, key: &str, value: &str) -
     match key {
         "default_public_key" | "public_key" => {
             validate_key_file_path(value, "Public");
-            config.default_public_key = Some(value.to_string());
+            config.default_public_key = Some(absolute_path(value)?);
         }
         "default_private_key" | "private_key" => {
             validate_key_file_path(value, "Private");
-            config.default_private_key = Some(value.to_string());
+            config.default_private_key = Some(absolute_path(value)?);
         }
         "default_output_dir" | "output_dir" => {
-            config.default_output_dir = Some(value.to_string());
+            config.default_output_dir = Some(absolute_path(value)?);
         }
         "default_chunk_size" | "chunk_size" => {
             config.default_chunk_size = Some(parse_and_validate_chunk_size(value)?);
@@ -243,6 +410,11 @@ fn update_config_value(config: &mut FluxEncryptConfig, key: &str, value: &str) -
     Ok(())
 }
 
+/// Resolve a path against the working directory, where the user typed it.
+fn absolute_path(value: &str) -> anyhow::Result<String> {
+    resolve_path(&std::env::current_dir()?, value)
+}
+
 fn validate_key_file_path(path_str: &str, key_type: &str) {
     let path = Path::new(path_str);
     if !path.exists() {
@@ -260,11 +432,19 @@ fn parse_and_validate_chunk_size(value: &str) -> anyhow::Result<usize> {
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid chunk size: {}", value))?;
 
-    if chunk_size < 1024 {
-        return Err(anyhow::anyhow!("Chunk size must be at least 1024 bytes"));
-    }
-
+    check_chunk_size(chunk_size)?;
     Ok(chunk_size)
+}
+
+fn check_chunk_size(chunk_size: usize) -> CommandResult {
+    if !CHUNK_SIZES.contains(&chunk_size) {
+        return Err(anyhow::anyhow!(
+            "Chunk size must be from {} to {} bytes",
+            CHUNK_SIZES.start(),
+            CHUNK_SIZES.end()
+        ));
+    }
+    Ok(())
 }
 
 fn display_config_set_success(key: &str, value: &str) {
@@ -276,8 +456,8 @@ fn display_config_set_success(key: &str, value: &str) {
     );
 }
 
-fn get_config(key: &str) -> CommandResult {
-    let config = load_config().unwrap_or_default();
+fn get_config(config_path: &Path, key: &str) -> CommandResult {
+    let config = load_config(config_path)?;
 
     match key {
         "default_public_key" | "public_key" => {
@@ -333,11 +513,13 @@ fn print_config_not_set_message(key: &str) {
     );
 }
 
-fn reset_config() -> CommandResult {
-    let config_path = get_config_path();
-
+fn reset_config(config_path: &Path, explicit: bool) -> CommandResult {
     if config_path.exists() {
-        fs::remove_file(&config_path)
+        if explicit {
+            // Do not delete some other file named by mistake.
+            load_config(config_path)?;
+        }
+        fs::remove_file(config_path)
             .map_err(|e| anyhow::anyhow!("Failed to remove config file: {}", e))?;
         println!("{} Configuration reset to defaults", "✓".green().bold());
     } else {
@@ -347,9 +529,7 @@ fn reset_config() -> CommandResult {
     Ok(())
 }
 
-fn init_config() -> CommandResult {
-    let config_path = get_config_path();
-
+fn init_config(config_path: &Path) -> CommandResult {
     // Create config directory if it doesn't exist
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)
@@ -366,7 +546,7 @@ fn init_config() -> CommandResult {
     }
 
     let config = FluxEncryptConfig::default();
-    save_config(&config)?;
+    save_config(config_path, &config)?;
 
     println!(
         "{} Initialized configuration file at {}",
@@ -381,23 +561,25 @@ fn init_config() -> CommandResult {
     Ok(())
 }
 
-fn load_config() -> anyhow::Result<FluxEncryptConfig> {
-    let config_path = get_config_path();
-
-    if !config_path.exists() {
-        return Ok(FluxEncryptConfig::default());
-    }
-
-    let content = fs::read_to_string(&config_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read config file: {}", e))?;
-
-    serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("Failed to parse config file: {}", e))
+fn load_config(config_path: &Path) -> anyhow::Result<FluxEncryptConfig> {
+    Ok(read_config(config_path)?.unwrap_or_default())
 }
 
-fn save_config(config: &FluxEncryptConfig) -> anyhow::Result<()> {
-    let config_path = get_config_path();
+/// Read a config file, or `None` if it does not exist.
+fn read_config(config_path: &Path) -> anyhow::Result<Option<FluxEncryptConfig>> {
+    let name = config_path.display();
+    let content = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow::anyhow!("Failed to read config file {name}: {e}")),
+    };
 
+    serde_json::from_str(&content)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("Failed to parse config file {name}: {e}"))
+}
+
+fn save_config(config_path: &Path, config: &FluxEncryptConfig) -> anyhow::Result<()> {
     // Create config directory if it doesn't exist
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)
@@ -407,14 +589,16 @@ fn save_config(config: &FluxEncryptConfig) -> anyhow::Result<()> {
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| anyhow::anyhow!("Failed to serialize config: {}", e))?;
 
-    fs::write(&config_path, content)
+    fs::write(config_path, content)
         .map_err(|e| anyhow::anyhow!("Failed to write config file: {}", e))?;
 
     Ok(())
 }
 
-fn get_config_path() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
+fn get_config_path(explicit: Option<&str>) -> PathBuf {
+    if let Some(path) = explicit {
+        PathBuf::from(path)
+    } else if let Some(config_dir) = dirs::config_dir() {
         config_dir.join("fluxencrypt").join("config.json")
     } else {
         PathBuf::from(".fluxencrypt-config.json")

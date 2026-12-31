@@ -1,6 +1,6 @@
 //! Verify command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use base64::Engine as _;
 use clap::Args;
 use colored::*;
@@ -15,7 +15,7 @@ pub struct VerifyCommand {
     #[arg(short, long)]
     file: String,
 
-    /// Private key file path (required for decryption verification)
+    /// Private key file path, required for decryption verification (default: default_private_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -28,7 +28,11 @@ pub struct VerifyCommand {
     verbose: bool,
 }
 
-pub fn execute(cmd: VerifyCommand) -> CommandResult {
+pub fn execute(mut cmd: VerifyCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    if cmd.key.is_none() && !cmd.structure_only {
+        cmd.key = settings.private_key();
+    }
     let mut file = BufReader::new(fs::File::open(&cmd.file)?);
     let prefix = read_dispatch_prefix(&mut file)?;
     let is_raw_v2 = prefix.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC);
