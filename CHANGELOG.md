@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defaults, and limits `default_chunk_size` to the 1 MiB that v2 accepts.
 - `BatchProcessor::sequential` stops at the first failed file when
   `continue_on_error` is false. It went on and reported success. The error names
-  the file. A parallel legacy batch starts no other file after a failure; it
+  the file; one from the system or another library is returned as it is, and the log
+  names the file. A parallel legacy batch starts no other file after a failure; it
   returned the error only after it had processed every file.
 - `BatchProcessor` and legacy RSA batches refuse to start when two outputs share a
   path or an output would replace an input. They overwrote the file and reported

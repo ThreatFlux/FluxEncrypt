@@ -61,14 +61,12 @@ impl Default for BatchConfig {
     }
 }
 
-/// Add the paths to an error, which names no file on its own. The few kinds that
-/// wrap another library's error cannot take them, so the log names the file.
+/// Add the paths to an error, which names no file on its own. The kinds that wrap an
+/// error of the system or of another library stay as they are, with its code and source,
+/// so the log names the file.
 fn name_failed_file(mut error: FluxError, input: &Path, output: &Path) -> FluxError {
     let paths = format!("{} -> {}", input.display(), output.display());
     match &mut error {
-        FluxError::IoError { source } => {
-            *source = std::io::Error::new(source.kind(), format!("{paths}: {source}"));
-        }
         FluxError::CryptoError { message }
         | FluxError::KeyError { message }
         | FluxError::InvalidInput { message }
