@@ -8,9 +8,8 @@ use crate::config::Config;
 use crate::error::{FluxError, Result};
 use crate::keys::{PrivateKey, PublicKey};
 use crate::stream::{FileStreamCipher, cipher::ProgressCallback};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "parallel")]
-use std::sync::Arc;
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,6 +60,21 @@ impl Default for BatchConfig {
     }
 }
 
+/// Add the paths to an I/O error, which names no file on its own. Other errors
+/// keep their kind, so the log names the file for them.
+fn name_failed_file(error: FluxError, input: &Path, output: &Path) -> FluxError {
+    let paths = format!("{} -> {}", input.display(), output.display());
+    match error {
+        FluxError::IoError { source } => {
+            std::io::Error::new(source.kind(), format!("{paths}: {source}")).into()
+        }
+        other => {
+            log::error!("Failed to process {paths}: {other}");
+            other
+        }
+    }
+}
+
 impl BatchProcessor {
     /// Create a new batch processor
     pub fn new(config: Config) -> Self {
@@ -89,6 +103,10 @@ impl BatchProcessor {
     ///
     /// # Returns
     /// Batch processing results
+    ///
+    /// # Errors
+    /// Returns an error before writing anything if two outputs share a path or an
+    /// output would replace an input, even when `continue_on_error` is set.
     pub fn encrypt_files<P: AsRef<Path>>(
         &self,
         input_files: &[P],
@@ -100,18 +118,11 @@ impl BatchProcessor {
         let start_time = std::time::Instant::now();
         let output_dir = output_dir.as_ref();
 
+        // Prepare file pairs before anything is written
+        let file_pairs = self.plan_file_pairs(input_files, output_dir, batch_config)?;
+
         // Create output directory
         std::fs::create_dir_all(output_dir)?;
-
-        // Prepare file pairs
-        let file_pairs: Vec<_> = input_files
-            .iter()
-            .map(|input| {
-                let input_path = input.as_ref();
-                let output_path = self.build_output_path(input_path, output_dir, batch_config);
-                (input_path.to_path_buf(), output_path)
-            })
-            .collect();
 
         // Process files
         let result = if self.parallel {
@@ -139,6 +150,10 @@ impl BatchProcessor {
     ///
     /// # Returns
     /// Batch processing results
+    ///
+    /// # Errors
+    /// Returns an error before writing anything if two outputs share a path or an
+    /// output would replace an input, even when `continue_on_error` is set.
     pub fn decrypt_files<P: AsRef<Path>>(
         &self,
         input_files: &[P],
@@ -150,18 +165,11 @@ impl BatchProcessor {
         let start_time = std::time::Instant::now();
         let output_dir = output_dir.as_ref();
 
+        // Prepare file pairs before anything is written
+        let file_pairs = self.plan_file_pairs(input_files, output_dir, batch_config)?;
+
         // Create output directory
         std::fs::create_dir_all(output_dir)?;
-
-        // Prepare file pairs
-        let file_pairs: Vec<_> = input_files
-            .iter()
-            .map(|input| {
-                let input_path = input.as_ref();
-                let output_path = self.build_output_path(input_path, output_dir, batch_config);
-                (input_path.to_path_buf(), output_path)
-            })
-            .collect();
 
         // Process files
         let result = if self.parallel {
@@ -200,6 +208,65 @@ impl BatchProcessor {
         Ok(files)
     }
 
+    /// Run `process` on every file pair in parallel; `operation` names it in the log
+    #[cfg(feature = "parallel")]
+    fn process_parallel(
+        file_pairs: &[(PathBuf, PathBuf)],
+        batch_config: &BatchConfig,
+        progress: Option<ProgressCallback>,
+        operation: &str,
+        process: impl Fn(&Path, &Path) -> Result<u64> + Sync,
+    ) -> BatchOperationResult {
+        use rayon::prelude::*;
+
+        let finished = AtomicU64::new(0);
+        let results: Vec<_> = file_pairs
+            .par_iter()
+            .map(|(input_path, output_path)| {
+                let result = process(input_path, output_path);
+                match &result {
+                    Ok(_) => {
+                        let current = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(callback) = &progress {
+                            callback(current, file_pairs.len() as u64);
+                        }
+                    }
+                    Err(e) if batch_config.continue_on_error => {
+                        log::warn!("Failed to {operation} {}: {e}", input_path.display());
+                    }
+                    Err(_) => {}
+                }
+                result
+            })
+            .collect();
+        Self::summarize(file_pairs, results, batch_config.continue_on_error)
+    }
+
+    /// Add up the results, or return the first error unless the batch continues
+    #[cfg(feature = "parallel")]
+    fn summarize(
+        file_pairs: &[(PathBuf, PathBuf)],
+        results: Vec<Result<u64>>,
+        continue_on_error: bool,
+    ) -> BatchOperationResult {
+        let mut processed_count = 0;
+        let mut total_bytes = 0;
+        let mut failed_files = Vec::new();
+        for ((input_path, output_path), result) in file_pairs.iter().zip(results) {
+            match result {
+                Ok(bytes) => {
+                    processed_count += 1;
+                    total_bytes += bytes;
+                }
+                Err(e) if continue_on_error => {
+                    failed_files.push((input_path.clone(), e.to_string()));
+                }
+                Err(e) => return Err(name_failed_file(e, input_path, output_path)),
+            }
+        }
+        Ok((processed_count, total_bytes, failed_files))
+    }
+
     /// Encrypt files parallel implementation
     #[cfg(feature = "parallel")]
     fn encrypt_files_parallel(
@@ -209,60 +276,13 @@ impl BatchProcessor {
         batch_config: &BatchConfig,
         progress: Option<ProgressCallback>,
     ) -> BatchOperationResult {
-        use rayon::prelude::*;
-
-        let processed_count = Arc::new(AtomicU64::new(0));
-        let total_bytes = Arc::new(AtomicU64::new(0));
-        let failed_files = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let results: Vec<_> = file_pairs
-            .par_iter()
-            .map(|(input_path, output_path)| {
-                let result = self
-                    .cipher
-                    .encrypt_file(input_path, output_path, public_key, None);
-
-                match result {
-                    Ok(bytes) => {
-                        processed_count.fetch_add(1, Ordering::Relaxed);
-                        total_bytes.fetch_add(bytes, Ordering::Relaxed);
-
-                        // Call progress callback if provided
-                        if let Some(ref callback) = progress {
-                            let current_processed = processed_count.load(Ordering::Relaxed);
-                            callback(current_processed, file_pairs.len() as u64);
-                        }
-
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let error_msg = e.to_string();
-                        failed_files
-                            .lock()
-                            .unwrap()
-                            .push((input_path.clone(), error_msg.clone()));
-
-                        if !batch_config.continue_on_error {
-                            return Err(e);
-                        }
-
-                        log::warn!("Failed to encrypt {}: {}", input_path.display(), error_msg);
-                        Ok(())
-                    }
-                }
-            })
-            .collect();
-
-        // Check if any operations failed and continue_on_error is false
-        for result in results {
-            result?;
-        }
-
-        let final_processed = processed_count.load(Ordering::Relaxed) as usize;
-        let final_bytes = total_bytes.load(Ordering::Relaxed);
-        let final_failed = Arc::try_unwrap(failed_files).unwrap().into_inner().unwrap();
-
-        Ok((final_processed, final_bytes, final_failed))
+        Self::process_parallel(
+            file_pairs,
+            batch_config,
+            progress,
+            "encrypt",
+            |input, output| self.cipher.encrypt_file(input, output, public_key, None),
+        )
     }
 
     /// Encrypt files sequential implementation (fallback when parallel feature is disabled)
@@ -300,7 +320,7 @@ impl BatchProcessor {
                 }
                 Err(e) => {
                     if !batch_config.continue_on_error {
-                        return Err(e);
+                        return Err(name_failed_file(e, input_path, output_path));
                     }
                     failed_files.push((input_path.clone(), e.to_string()));
                     log::warn!("Failed to encrypt {}: {}", input_path.display(), e);
@@ -325,60 +345,13 @@ impl BatchProcessor {
         batch_config: &BatchConfig,
         progress: Option<ProgressCallback>,
     ) -> BatchOperationResult {
-        use rayon::prelude::*;
-
-        let processed_count = Arc::new(AtomicU64::new(0));
-        let total_bytes = Arc::new(AtomicU64::new(0));
-        let failed_files = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let results: Vec<_> = file_pairs
-            .par_iter()
-            .map(|(input_path, output_path)| {
-                let result = self
-                    .cipher
-                    .decrypt_file(input_path, output_path, private_key, None);
-
-                match result {
-                    Ok(bytes) => {
-                        processed_count.fetch_add(1, Ordering::Relaxed);
-                        total_bytes.fetch_add(bytes, Ordering::Relaxed);
-
-                        // Call progress callback if provided
-                        if let Some(ref callback) = progress {
-                            let current_processed = processed_count.load(Ordering::Relaxed);
-                            callback(current_processed, file_pairs.len() as u64);
-                        }
-
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let error_msg = e.to_string();
-                        failed_files
-                            .lock()
-                            .unwrap()
-                            .push((input_path.clone(), error_msg.clone()));
-
-                        if !batch_config.continue_on_error {
-                            return Err(e);
-                        }
-
-                        log::warn!("Failed to decrypt {}: {}", input_path.display(), error_msg);
-                        Ok(())
-                    }
-                }
-            })
-            .collect();
-
-        // Check if any operations failed and continue_on_error is false
-        for result in results {
-            result?;
-        }
-
-        let final_processed = processed_count.load(Ordering::Relaxed) as usize;
-        let final_bytes = total_bytes.load(Ordering::Relaxed);
-        let final_failed = Arc::try_unwrap(failed_files).unwrap().into_inner().unwrap();
-
-        Ok((final_processed, final_bytes, final_failed))
+        Self::process_parallel(
+            file_pairs,
+            batch_config,
+            progress,
+            "decrypt",
+            |input, output| self.cipher.decrypt_file(input, output, private_key, None),
+        )
     }
 
     #[cfg(not(feature = "parallel"))]
@@ -414,7 +387,7 @@ impl BatchProcessor {
                 }
                 Err(e) => {
                     if !batch_config.continue_on_error {
-                        return Err(e);
+                        return Err(name_failed_file(e, input_path, output_path));
                     }
                     failed_files.push((input_path.clone(), e.to_string()));
                     log::warn!("Failed to decrypt {}: {}", input_path.display(), e);
@@ -428,6 +401,34 @@ impl BatchProcessor {
         }
 
         Ok((processed_count, total_bytes, failed_files))
+    }
+
+    /// Pair each input with its output, refusing a batch in which one file would
+    /// replace another.
+    fn plan_file_pairs<P: AsRef<Path>>(
+        &self,
+        input_files: &[P],
+        output_dir: &Path,
+        batch_config: &BatchConfig,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        // Absolute, because a relative and an absolute path can name the same file.
+        let mut used = input_files
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<HashSet<_>>>()?;
+        let mut file_pairs = Vec::with_capacity(input_files.len());
+        for input in input_files {
+            let input_path = input.as_ref();
+            let output_path = self.build_output_path(input_path, output_dir, batch_config);
+            if !used.insert(std::path::absolute(&output_path)?) {
+                return Err(FluxError::invalid_input(format!(
+                    "Output path overlaps an input or another output: {}",
+                    output_path.display()
+                )));
+            }
+            file_pairs.push((input_path.to_path_buf(), output_path));
+        }
+        Ok(file_pairs)
     }
 
     /// Build output path for a file
@@ -533,6 +534,92 @@ mod tests {
 
         let processor = BatchProcessor::sequential(Config::default());
         assert!(!processor.parallel);
+    }
+
+    #[test]
+    fn test_a_batch_that_stops_names_the_failed_file() {
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing.txt");
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let config = BatchConfig {
+            continue_on_error: false,
+            ..BatchConfig::default()
+        };
+
+        for processor in [
+            BatchProcessor::sequential(Config::default()),
+            BatchProcessor::default(),
+        ] {
+            let files = vec![missing.clone()];
+            let output = directory.path().join("out");
+            let errors = [
+                processor.encrypt_files(&files, output.clone(), keys.public_key(), &config, None),
+                processor.decrypt_files(&files, output, keys.private_key(), &config, None),
+            ];
+            for error in errors {
+                let error = error.unwrap_err().to_string();
+                assert!(error.contains("missing.txt"), "{error}");
+            }
+        }
+    }
+
+    /// Assert that both directions refuse the batch and leave `untouched` alone.
+    fn assert_batch_refused(
+        files: &[PathBuf],
+        output: &Path,
+        config: &BatchConfig,
+        untouched: &Path,
+    ) {
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        for processor in [
+            BatchProcessor::sequential(Config::default()),
+            BatchProcessor::default(),
+        ] {
+            let output = output.to_path_buf();
+            let results = [
+                processor.encrypt_files(files, output.clone(), keys.public_key(), config, None),
+                processor.decrypt_files(files, output, keys.private_key(), config, None),
+            ];
+            for result in results {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("report"), "{error}");
+                assert_eq!(std::fs::read(untouched).unwrap(), b"first");
+            }
+        }
+    }
+
+    #[test]
+    fn test_colliding_outputs_are_refused_before_anything_is_written() {
+        let directory = tempdir().unwrap();
+        let output = directory.path().join("out");
+        let mut files = Vec::new();
+        for (parent, content) in [("a", "first"), ("b", "second")] {
+            std::fs::create_dir(directory.path().join(parent)).unwrap();
+            files.push(directory.path().join(parent).join("report"));
+            std::fs::write(files.last().unwrap(), content).unwrap();
+        }
+        let config = BatchConfig {
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+
+        assert_batch_refused(&files, &output, &config, &files[0]);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn test_outputs_that_replace_an_input_are_refused() {
+        let directory = tempdir().unwrap();
+        let input = directory.path().join("report");
+        std::fs::write(&input, b"first").unwrap();
+        let config = BatchConfig {
+            output_pattern: Some("{name}".to_string()),
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+
+        let files = [input.clone()];
+        assert_batch_refused(&files, directory.path(), &config, &input);
     }
 
     #[test]
