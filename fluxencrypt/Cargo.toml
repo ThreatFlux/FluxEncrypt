@@ -50,6 +50,7 @@ log = { workspace = true }
 hex = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]

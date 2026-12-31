@@ -49,7 +49,8 @@ pub struct BatchEncryptCommand {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Continue processing on error (default: continue_on_error setting, then false)
+    /// Continue processing on error (default: continue_on_error setting, then false); a failed file
+    /// gives exit code 1, but 0 in a legacy RSA batch with this flag
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     continue_on_error: Option<bool>,
 
@@ -88,7 +89,8 @@ pub struct BatchDecryptCommand {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Continue processing on error (default: continue_on_error setting, then false)
+    /// Continue processing on error (default: continue_on_error setting, then false); a failed file
+    /// gives exit code 1, but 0 in a legacy RSA batch with this flag
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     continue_on_error: Option<bool>,
 
@@ -609,7 +611,9 @@ fn display_batch_results(operation: &str, result: &BatchResult, elapsed: std::ti
     display_summary_stats(operation, result, elapsed);
     display_throughput_if_applicable(result, elapsed);
     display_failed_files_if_any(&result.failed_files);
-    display_completion_message_if_successful(operation, result.processed_count);
+    if result.failed_files.is_empty() {
+        display_completion_message_if_successful(operation, result.processed_count);
+    }
 }
 
 /// Display summary statistics for batch operation

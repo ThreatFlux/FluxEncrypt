@@ -110,18 +110,8 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let file = std::fs::File::open(path).ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle is open and `info` is valid for writes during the call.
-    let found = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-    (found != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+fn file_identity(path: &Path) -> Option<same_file::Handle> {
+    same_file::Handle::from_path(path).ok()
 }
 
 #[cfg(not(any(unix, windows)))]

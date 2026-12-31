@@ -135,7 +135,8 @@ fn a_legacy_batch_does_not_replace_a_v2_file_that_it_skips() {
     // Elsewhere the skipped file's name is free, because it gets no output.
     decrypt_into("out")
         .success()
-        .stdout(predicate::str::contains("Failed files"));
+        .stdout(predicate::str::contains("Failed files"))
+        .stdout(predicate::str::contains("completed successfully").not());
     assert_eq!(fs::read(sandbox.path("out/a")).unwrap(), b"message");
     assert_eq!(fs::read(sandbox.path("in/a")).unwrap(), v2_file);
 }

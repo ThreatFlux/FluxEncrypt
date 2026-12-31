@@ -823,6 +823,7 @@ dependencies = [
  "ring",
  "rsa",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "shake",
