@@ -85,7 +85,8 @@ pub enum Compression {
 pub struct Config {
     /// Cipher suite for legacy RSA envelopes. V2 always uses AES-256-GCM.
     pub cipher_suite: CipherSuite,
-    /// Key derivation parameters. Validated, but not used by any operation.
+    /// Key derivation parameters. Not used by any operation. [`Config::validate`]
+    /// checks PBKDF2 parameters only; Argon2 parameters are not validated.
     pub key_derivation: KeyDerivation,
     /// RSA key size. Not used by any operation; pass the size to
     /// [`crate::keys::KeyPair::generate`].
