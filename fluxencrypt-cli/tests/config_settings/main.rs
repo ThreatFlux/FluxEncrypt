@@ -2,6 +2,7 @@
 //! that flags override.
 
 mod batch;
+mod protected_files;
 mod sandbox;
 
 use predicates::prelude::*;
