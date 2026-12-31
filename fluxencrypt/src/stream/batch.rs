@@ -11,7 +11,7 @@ use crate::stream::{FileStreamCipher, cipher::ProgressCallback};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "parallel")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Type alias for batch operation results
 type BatchOperationResult = Result<(usize, u64, Vec<(PathBuf, String)>)>;
@@ -299,10 +299,14 @@ impl BatchProcessor {
         use rayon::prelude::*;
 
         let finished = AtomicU64::new(0);
+        let stopped = AtomicBool::new(false);
         let process_all = || -> Vec<_> {
             file_pairs
                 .par_iter()
                 .map(|(input_path, output_path)| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let result = process(input_path, output_path);
                     match &result {
                         Ok(_) => {
@@ -314,9 +318,10 @@ impl BatchProcessor {
                         Err(e) if batch_config.continue_on_error => {
                             log::warn!("Failed to {operation} {}: {e}", input_path.display());
                         }
-                        Err(_) => {}
+                        // Files that have started still finish
+                        Err(_) => stopped.store(true, Ordering::Relaxed),
                     }
-                    result
+                    Some(result)
                 })
                 .collect()
         };
@@ -334,11 +339,12 @@ impl BatchProcessor {
         Self::summarize(file_pairs, results, batch_config.continue_on_error)
     }
 
-    /// Add up the results, or return the first error unless the batch continues
+    /// Add up the results, or return the first error unless the batch continues. Files
+    /// without a result were not started, because another one failed.
     #[cfg(feature = "parallel")]
     fn summarize(
         file_pairs: &[(PathBuf, PathBuf)],
-        results: Vec<Result<u64>>,
+        results: Vec<Option<Result<u64>>>,
         continue_on_error: bool,
     ) -> BatchOperationResult {
         let mut processed_count = 0;
@@ -346,14 +352,15 @@ impl BatchProcessor {
         let mut failed_files = Vec::new();
         for ((input_path, output_path), result) in file_pairs.iter().zip(results) {
             match result {
-                Ok(bytes) => {
+                None => {}
+                Some(Ok(bytes)) => {
                     processed_count += 1;
                     total_bytes += bytes;
                 }
-                Err(e) if continue_on_error => {
+                Some(Err(e)) if continue_on_error => {
                     failed_files.push((input_path.clone(), e.to_string()));
                 }
-                Err(e) => return Err(name_failed_file(e, input_path, output_path)),
+                Some(Err(e)) => return Err(name_failed_file(e, input_path, output_path)),
             }
         }
         Ok((processed_count, total_bytes, failed_files))
@@ -856,6 +863,37 @@ mod tests {
                 batch.decrypt_files(&files, output, keys.private_key(), &config, progress)
             });
             assert!(most <= limit, "decrypted {most} files at once, not {limit}");
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn test_parallel_batch_starts_no_file_after_a_failure() {
+        let directory = tempdir().unwrap();
+        let files = ["missing", "b", "c", "d"].map(|name| directory.path().join(name));
+        for file in &files[1..] {
+            std::fs::write(file, b"message").unwrap();
+        }
+        let output = directory.path().join("out");
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let batch = BatchProcessor::default();
+        for continue_on_error in [false, true] {
+            let config = BatchConfig {
+                continue_on_error,
+                max_parallel: Some(1),
+                preserve_structure: false,
+                ..BatchConfig::default()
+            };
+            let result =
+                batch.encrypt_files(&files, output.clone(), keys.public_key(), &config, None);
+            if continue_on_error {
+                assert_eq!(result.unwrap().processed_count, 3);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("missing"), "{error}");
+                assert!(!output.join("b.enc").exists());
+                assert!(!output.join("d.enc").exists());
+            }
         }
     }
 
