@@ -136,6 +136,7 @@ pub fn execute_decrypt(mut cmd: StreamDecryptCommand, settings: &Settings) -> Co
 
     let bytes_processed = perform_stream_decryption(
         &cipher,
+        &cmd.input,
         reader,
         &cmd.output,
         &private_key,
@@ -442,16 +443,13 @@ fn perform_stream_encryption(
 /// Perform stream decryption operation
 fn perform_stream_decryption(
     cipher: &FileStreamCipher,
+    input_path: &str,
     reader: impl Read,
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     progress_callback: Box<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<u64, anyhow::Error> {
-    let output = Path::new(output_path);
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let output_file = fs::File::create(output)?;
+    let output_file = crate::utils::create_output(output_path, input_path)?;
     cipher
         .stream_cipher()
         .decrypt_stream(private_key, reader, output_file, Some(progress_callback))

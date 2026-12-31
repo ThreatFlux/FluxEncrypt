@@ -6,8 +6,10 @@ use crate::commands::{
 };
 use clap::{Args, Subcommand};
 use colored::*;
+use fluxencrypt::stream::would_replace;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -177,15 +179,12 @@ impl Settings {
         let variables = ["FLUXENCRYPT_PUBLIC_KEY", "FLUXENCRYPT_PRIVATE_KEY"];
         let mut files: Vec<_> = self.file.iter().cloned().collect();
         files.extend(stored.into_iter().flatten().map(PathBuf::from));
-        files.extend(
-            variables
-                .iter()
-                .filter_map(std::env::var_os)
-                .map(PathBuf::from),
-        );
-        files.extend(keys.into_iter().map(PathBuf::from));
+        let values = variables.iter().filter_map(std::env::var_os);
         // A variable can also hold the key itself
-        files.retain(|file| file.is_file());
+        files.extend(values.map(PathBuf::from).filter(|value| value.exists()));
+        files.extend(keys.into_iter().map(PathBuf::from));
+        // Keep a file that cannot be examined
+        files.retain(|file| file.try_exists().unwrap_or(true));
         files
     }
 
@@ -199,7 +198,7 @@ impl Settings {
             return Ok(());
         };
         for file in self.files_in_use(keys) {
-            if same_file::is_same_file(output, file).unwrap_or(false) {
+            if would_replace(Path::new(output), &file)? {
                 return Err(anyhow::anyhow!(
                     "Output path would replace a key or configuration file: {output}"
                 ));
@@ -446,10 +445,14 @@ fn display_boolean_option(icon: &str, label: &str, value: Option<bool>, color: &
 }
 
 fn set_config(config_path: &Path, key: &str, value: &str) -> CommandResult {
-    let mut config = load_config(config_path)?;
+    // A path such as `new/../config.json` leads to a file only once `new` exists
+    create_config_directory(config_path)?;
+    let stored = read_config(config_path)?;
+    let is_new = stored.is_none();
+    let mut config = stored.unwrap_or_default();
 
     update_config_value(&mut config, key, value)?;
-    save_config(config_path, &config)?;
+    save_config(config_path, &config, is_new)?;
     display_config_set_success(key, value);
 
     Ok(())
@@ -613,11 +616,7 @@ fn reset_config(config_path: &Path, explicit: bool) -> CommandResult {
 }
 
 fn init_config(config_path: &Path) -> CommandResult {
-    // Create config directory if it doesn't exist
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| anyhow::anyhow!("Failed to create config directory: {}", e))?;
-    }
+    create_config_directory(config_path)?;
 
     if config_path.exists() {
         println!(
@@ -629,7 +628,7 @@ fn init_config(config_path: &Path) -> CommandResult {
     }
 
     let config = FluxEncryptConfig::default();
-    save_config(config_path, &config)?;
+    save_config(config_path, &config, true)?;
 
     println!(
         "{} Initialized configuration file at {}",
@@ -662,17 +661,29 @@ fn read_config(config_path: &Path) -> anyhow::Result<Option<FluxEncryptConfig>> 
         .map_err(|e| anyhow::anyhow!("Failed to parse config file {name}: {e}"))
 }
 
-fn save_config(config_path: &Path, config: &FluxEncryptConfig) -> anyhow::Result<()> {
-    // Create config directory if it doesn't exist
+/// Create the folder of the config file if it doesn't exist
+fn create_config_directory(config_path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| anyhow::anyhow!("Failed to create config directory: {}", e))?;
     }
+    Ok(())
+}
 
+/// Write the config file. A new one never replaces a file, whose content nobody has read.
+fn save_config(config_path: &Path, config: &FluxEncryptConfig, is_new: bool) -> anyhow::Result<()> {
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| anyhow::anyhow!("Failed to serialize config: {}", e))?;
 
-    fs::write(config_path, content)
+    let mut options = fs::OpenOptions::new();
+    if is_new {
+        options.write(true).create_new(true);
+    } else {
+        options.write(true).truncate(true);
+    }
+    options
+        .open(config_path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
         .map_err(|e| anyhow::anyhow!("Failed to write config file: {}", e))?;
 
     Ok(())

@@ -266,6 +266,7 @@ impl FileStreamCipher {
         }
 
         let input_file = std::fs::File::open(input_path)?;
+        super::file_paths::check_not_input(output_path, input_path)?;
         let output_file = std::fs::File::create(output_path)?;
 
         log::info!(
@@ -316,6 +317,7 @@ impl FileStreamCipher {
         }
 
         let input_file = std::fs::File::open(input_path)?;
+        super::file_paths::check_not_input(output_path, input_path)?;
         let output_file = std::fs::File::create(output_path)?;
 
         log::info!(

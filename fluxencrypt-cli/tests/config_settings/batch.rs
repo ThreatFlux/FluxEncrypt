@@ -264,6 +264,24 @@ fn single_file_commands_do_not_replace_a_key_or_settings() {
     }
     assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
 
+    // The path is not valid before the batch creates `new`, and the stream commands too
+    for (command, key) in [
+        ("stream-encrypt", "legacy.pub"),
+        ("stream-decrypt", "keys/report.enc"),
+    ] {
+        for name in ["report.enc", "settings.json"] {
+            sandbox
+                .cli()
+                .args(["--config", "keys/settings.json", command, "--key", key])
+                .args(["--input", "in/report.enc"])
+                .args(["--output", &format!("new/../keys/{name}")])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("key or configuration file"));
+        }
+    }
+    assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+
     // An additional recipient's key is in use too
     sandbox.keygen("other");
     let other = fs::read(sandbox.path("other.pub")).unwrap();
@@ -274,6 +292,66 @@ fn single_file_commands_do_not_replace_a_key_or_settings() {
         .assert()
         .failure();
     assert_eq!(fs::read(sandbox.path("other.pub")).unwrap(), other);
+}
+
+// A file can be writable although nobody may read it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_key_is_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = key_in_reach();
+    let key = sandbox.path("keys/report.enc");
+    let set_mode = |mode| fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+    let before = fs::read(&key).unwrap();
+    set_mode(0o200);
+    for (command, input) in [
+        ("encrypt", "--input"),
+        ("stream-encrypt", "--input"),
+        ("batch-encrypt", "--input-dir"),
+    ] {
+        let output = match command {
+            "batch-encrypt" => vec!["--output-dir=hard", "--output-pattern={name}", "--flatten"],
+            _ => vec!["--output=hard/report.enc"],
+        };
+        sandbox
+            .cli()
+            .args([
+                "--config",
+                "keys/settings.json",
+                command,
+                "--key",
+                "legacy.pub",
+            ])
+            .args([input, "in/report.enc"])
+            .args(output)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("key or configuration file"));
+    }
+    set_mode(0o600);
+    assert_eq!(fs::read(&key).unwrap(), before);
+}
+
+#[test]
+fn streaming_does_not_replace_its_own_input() {
+    let sandbox = key_in_reach();
+    fs::hard_link(sandbox.path("in/report.enc"), sandbox.path("again")).unwrap();
+    let before = fs::read(sandbox.path("again")).unwrap();
+    for (command, key) in [
+        ("stream-encrypt", "legacy.pub"),
+        ("stream-decrypt", "keys/report.enc"),
+    ] {
+        for output in ["in/report.enc", "again", "new/../again"] {
+            sandbox
+                .unconfigured()
+                .args([command, "--key", key, "--input", "in/report.enc"])
+                .args(["--output", output])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("would replace the input"));
+            assert_eq!(fs::read(sandbox.path("again")).unwrap(), before);
+        }
+    }
 }
 
 /// The key that must win, and the ones named by the variable and the flag.

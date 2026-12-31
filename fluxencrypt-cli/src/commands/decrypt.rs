@@ -405,14 +405,7 @@ fn decrypt_large_raw_file(
 ) -> CommandResult {
     let pb = create_progress_bar(file_size);
     let progress_callback = create_progress_callback(pb.clone());
-    let output_path_ref = Path::new(output_path);
-    if let Some(parent) = output_path_ref
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let output_file = fs::File::create(output_path_ref)?;
+    let output_file = crate::utils::create_output(output_path, input_path)?;
     let bytes_processed = cryptum
         .stream_cipher()
         .decrypt_stream(private_key, reader, output_file, Some(progress_callback))

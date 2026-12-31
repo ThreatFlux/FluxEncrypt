@@ -4,6 +4,7 @@ use crate::commands::CommandResult;
 use dialoguer::Confirm;
 use fluxencrypt::keys::parsing::KeyParser;
 use fluxencrypt::keys::{PrivateKey, PublicKey};
+use fluxencrypt::stream::would_replace;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -18,6 +19,19 @@ pub fn confirm_overwrite(path: &Path) -> anyhow::Result<bool> {
         .default(false)
         .interact()?;
     Ok(result)
+}
+
+/// Create the output of a stream, and its folder, unless it would replace the input.
+pub fn create_output(output: &str, input: &str) -> anyhow::Result<fs::File> {
+    let path = Path::new(output);
+    if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    // Compare them now that every folder exists
+    if would_replace(path, Path::new(input))? {
+        anyhow::bail!("Output path would replace the input: {output}");
+    }
+    Ok(fs::File::create(path)?)
 }
 
 /// Create output directory if it doesn't exist

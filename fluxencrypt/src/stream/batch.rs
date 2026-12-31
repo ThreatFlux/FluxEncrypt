@@ -7,6 +7,7 @@
 use crate::config::Config;
 use crate::error::{FluxError, Result};
 use crate::keys::{PrivateKey, PublicKey};
+use crate::stream::file_paths::{file_identity, path_key, resolve_file};
 use crate::stream::{FileStreamCipher, cipher::ProgressCallback};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -79,79 +80,6 @@ fn name_failed_file(mut error: FluxError, input: &Path, output: &Path) -> FluxEr
         other => log::error!("Failed to process {paths}: {other}"),
     }
     error
-}
-
-/// Where a path leads, for all spellings of a file, which need not exist yet
-struct ResolvedPath {
-    path: PathBuf,
-    /// The path goes through a link whose target does not exist. The batch may
-    /// create it, and then the link leads to `path`.
-    dangling_link: bool,
-}
-
-/// Follow links and `..`. A missing folder counts as an ordinary one, because the
-/// batch may create it.
-fn resolve_file(path: &Path) -> std::io::Result<ResolvedPath> {
-    const MAX_LINKS: usize = 40;
-
-    fn parts(path: &Path) -> impl Iterator<Item = PathBuf> {
-        path.components().rev().map(|part| part.as_os_str().into())
-    }
-
-    let mut resolved = PathBuf::new();
-    let mut links = 0;
-    let mut rest: Vec<_> = parts(&std::path::absolute(path)?).collect();
-    while let Some(part) = rest.pop() {
-        match part.components().next() {
-            Some(Component::ParentDir) => {
-                resolved.pop();
-                continue;
-            }
-            Some(Component::CurDir) | None => continue,
-            Some(_) => resolved.push(part),
-        }
-        if let Ok(existing) = std::fs::canonicalize(&resolved) {
-            resolved = existing;
-        } else if let Ok(target) = std::fs::read_link(&resolved) {
-            links += 1;
-            if links <= MAX_LINKS {
-                resolved.pop();
-                rest.extend(parts(&target));
-            }
-        }
-    }
-    Ok(ResolvedPath {
-        path: resolved,
-        dangling_link: links > 0,
-    })
-}
-
-/// What to compare for a resolved path, because these systems usually treat names
-/// that differ only by case as one file.
-fn path_key(resolved: &Path) -> PathBuf {
-    if cfg!(any(windows, target_os = "macos")) {
-        resolved.to_string_lossy().to_lowercase().into()
-    } else {
-        resolved.to_path_buf()
-    }
-}
-
-/// What all names of an existing file share, so that hard links are recognised.
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(windows)]
-fn file_identity(path: &Path) -> Option<same_file::Handle> {
-    same_file::Handle::from_path(path).ok()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn file_identity(_path: &Path) -> Option<(u64, u64)> {
-    None
 }
 
 impl BatchProcessor {
@@ -538,10 +466,14 @@ impl BatchProcessor {
             .map(|source| Ok(resolve_file(source.as_ref())?.path))
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut used: HashSet<_> = sources.iter().map(|source| path_key(source)).collect();
-        let mut identities: HashSet<_> = sources
-            .iter()
-            .filter_map(|source| file_identity(source))
-            .collect();
+        let mut identities = HashSet::new();
+        let mut unknown_source = None;
+        for source in &sources {
+            match file_identity(source) {
+                Ok(identity) => identities.extend(identity),
+                Err(error) => unknown_source = Some((source, error)),
+            }
+        }
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
@@ -554,8 +486,15 @@ impl BatchProcessor {
                 )));
             }
             let is_new_path = used.insert(path_key(&resolved.path));
-            let is_new_file =
-                file_identity(&resolved.path).is_none_or(|identity| identities.insert(identity));
+            let identity = file_identity(&resolved.path)?;
+            if let (Some(_), Some((source, error))) = (&identity, &unknown_source) {
+                return Err(FluxError::invalid_input(format!(
+                    "Cannot tell whether {} would replace {}: {error}",
+                    output_path.display(),
+                    source.display()
+                )));
+            }
+            let is_new_file = identity.is_none_or(|identity| identities.insert(identity));
             if !(is_new_path && is_new_file) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path overlaps an input or another output: {}",

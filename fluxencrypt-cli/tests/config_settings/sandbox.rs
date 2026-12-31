@@ -26,6 +26,10 @@ impl Sandbox {
         self.path(name).to_str().unwrap().to_string()
     }
 
+    pub fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap()
+    }
+
     /// The CLI with its working and home directories inside the sandbox.
     pub fn cli(&self) -> Command {
         let mut command = Command::cargo_bin("fluxencrypt-cli").unwrap();

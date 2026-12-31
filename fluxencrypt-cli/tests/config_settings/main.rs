@@ -51,6 +51,31 @@ fn config_flag_selects_the_file_for_the_config_command() {
 }
 
 #[test]
+fn config_reads_a_file_whose_folder_it_has_to_create_first() {
+    let sandbox = Sandbox::new();
+    let run = |arguments: &[&str]| {
+        let mut command = sandbox.cli();
+        command.args(["--config", "new/../notes.json", "config"]);
+        command.args(arguments).assert()
+    };
+
+    // Some other file stays as it is
+    fs::write(sandbox.path("notes.json"), "my notes").unwrap();
+    for arguments in [&["set", "verbose", "true"][..], &["init"]] {
+        let _ = fs::remove_dir(sandbox.path("new"));
+        run(arguments);
+        assert_eq!(sandbox.read("notes.json"), "my notes");
+    }
+
+    // Stored settings stay in the file
+    fs::write(sandbox.path("notes.json"), r#"{"default_pattern": ".txt"}"#).unwrap();
+    fs::remove_dir(sandbox.path("new")).unwrap();
+    run(&["set", "verbose", "true"]).success();
+    let content = sandbox.read("notes.json");
+    assert!(content.contains(".txt") && content.contains("\"verbose\": true"));
+}
+
+#[test]
 fn config_reset_leaves_other_files_alone() {
     let sandbox = Sandbox::new();
     fs::write(sandbox.path("notes.json"), r#"{"title": "keep"}"#).unwrap();
