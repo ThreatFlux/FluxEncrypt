@@ -80,10 +80,33 @@ impl Default for FluxEncryptConfig {
     }
 }
 
-/// Stored settings that apply where the command line gives no value.
-#[derive(Default)]
+impl FluxEncryptConfig {
+    /// No stored values, as opposed to the values that a new file starts with.
+    const EMPTY: Self = Self {
+        default_public_key: None,
+        default_private_key: None,
+        default_output_dir: None,
+        default_chunk_size: None,
+        use_parallel: None,
+        continue_on_error: None,
+        default_pattern: None,
+        preserve_structure: None,
+        verbose: None,
+    };
+}
+
+/// Stored settings that apply where the command line gives no value. A setting that
+/// no file holds is `None`, and its accessor returns the built-in value.
 pub struct Settings {
     config: FluxEncryptConfig,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            config: FluxEncryptConfig::EMPTY,
+        }
+    }
 }
 
 impl Settings {
@@ -99,7 +122,7 @@ impl Settings {
         }
         let mut config = match read_config(&path)? {
             Some(config) => config,
-            None if explicit.is_none() => FluxEncryptConfig::default(),
+            None if explicit.is_none() => return Ok(Self::default()),
             None => {
                 return Err(anyhow::anyhow!(
                     "Configuration file '{}' does not exist",

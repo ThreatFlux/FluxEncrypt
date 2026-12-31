@@ -139,6 +139,43 @@ fn settings_are_read_from_the_default_location() {
     sandbox.assert_opens("out.b64", "stored.fek", b"message");
 }
 
+/// The settings that an encrypted batch attributes to a configuration file.
+#[cfg(not(windows))]
+fn attributed_settings(mut command: assert_cmd::Command, output: &str) -> Vec<String> {
+    let result = command
+        .args(["--verbose", "batch-encrypt", "--key", "stored.pub"])
+        .args(["--input-dir", "in", "--output-dir", output])
+        .assert()
+        .success();
+    let result = result.get_output();
+    let text = [&result.stdout[..], &result.stderr[..]].concat();
+    String::from_utf8(text)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once("Configuration file setting: "))
+        .map(|(_, setting)| setting.to_string())
+        .collect()
+}
+
+// Windows takes the location from the system, not from the environment.
+#[cfg(not(windows))]
+#[test]
+fn only_stored_values_are_attributed_to_the_file() {
+    let sandbox = Sandbox::new();
+    sandbox.keygen("stored");
+    fs::create_dir(sandbox.path("in")).unwrap();
+    fs::write(sandbox.path("in/a.txt"), "message").unwrap();
+
+    // Neither a missing file nor one that leaves a setting out has a value
+    assert!(attributed_settings(sandbox.cli(), "out0").is_empty());
+    assert!(attributed_settings(sandbox.unconfigured(), "out1").is_empty());
+
+    // A stored value counts even where it is the same as the built-in one
+    sandbox.write_settings(r#"{"use_parallel": true}"#);
+    let settings = attributed_settings(sandbox.configured(), "out2");
+    assert_eq!(settings, ["use_parallel = true"]);
+}
+
 #[test]
 fn stored_chunk_size_applies_to_v2_stream_encryption() {
     let sandbox = Sandbox::new();
