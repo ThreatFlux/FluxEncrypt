@@ -43,35 +43,7 @@ pub fn execute(mut cmd: VerifyCommand, settings: &Settings) -> CommandResult {
         return verify_v2(cmd, Cursor::new(prefix).chain(file));
     }
     if is_encoded_v2 {
-        if cmd.structure_only {
-            // The prefix scanner has already counted these leading UTF-8
-            // whitespace bytes against the encoded input limit. Decode only
-            // enough for the bounded header, like the raw v2 path, so a FIFO
-            // writer need not close after sending a complete header.
-            let text = std::str::from_utf8(&prefix)?;
-            let trimmed = text.trim_start().as_bytes();
-            let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
-            let metadata = file.get_ref().metadata()?;
-            if metadata.is_file() && metadata.len() > encoded_limit as u64 {
-                anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
-            }
-            let consumed_whitespace = prefix.len() - trimmed.len();
-            let encoded = Cursor::new(trimmed)
-                .chain(file)
-                .take((encoded_limit - consumed_whitespace) as u64);
-            let decoded = base64::read::DecoderReader::new(
-                encoded,
-                &base64::engine::general_purpose::STANDARD,
-            );
-            return verify_v2(cmd, decoded);
-        }
-        let reader = Cursor::new(prefix).chain(file);
-        let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
-        if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
-            anyhow::bail!("Invalid v2 envelope magic");
-        }
-        return verify_v2(cmd, decoded.as_slice());
+        return verify_encoded_v2(cmd, prefix, file);
     }
     println!("{} Starting file verification...", "🔍".blue().bold());
 
@@ -94,6 +66,41 @@ pub fn execute(mut cmd: VerifyCommand, settings: &Settings) -> CommandResult {
         "🎉".green().bold()
     );
     Ok(())
+}
+
+/// Verify a base64 envelope of which `prefix` was already read from `file`
+fn verify_encoded_v2(
+    cmd: VerifyCommand,
+    prefix: Vec<u8>,
+    file: BufReader<fs::File>,
+) -> CommandResult {
+    if cmd.structure_only {
+        // The prefix scanner has already counted these leading UTF-8
+        // whitespace bytes against the encoded input limit. Decode only
+        // enough for the bounded header, like the raw v2 path, so a FIFO
+        // writer need not close after sending a complete header.
+        let text = std::str::from_utf8(&prefix)?;
+        let trimmed = text.trim_start().as_bytes();
+        let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
+        let metadata = file.get_ref().metadata()?;
+        if metadata.is_file() && metadata.len() > encoded_limit as u64 {
+            anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+        }
+        let consumed_whitespace = prefix.len() - trimmed.len();
+        let encoded = Cursor::new(trimmed)
+            .chain(file)
+            .take((encoded_limit - consumed_whitespace) as u64);
+        let decoded =
+            base64::read::DecoderReader::new(encoded, &base64::engine::general_purpose::STANDARD);
+        return verify_v2(cmd, decoded);
+    }
+    let reader = Cursor::new(prefix).chain(file);
+    let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
+    if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
+        anyhow::bail!("Invalid v2 envelope magic");
+    }
+    verify_v2(cmd, decoded.as_slice())
 }
 
 fn read_dispatch_prefix(file: &mut impl Read) -> anyhow::Result<Vec<u8>> {
