@@ -266,9 +266,9 @@ V2 private bundles are unencrypted. `--password` is rejected for v2 keys; use a 
 
 ### Container Image
 
-The published 0.8.5 image contains the legacy RSA CLI; the v2 changes in this source tree are not part of that image. The CLI is published to the GitHub Container Registry as
+The CLI is published to the GitHub Container Registry as
 `ghcr.io/threatflux/fluxencrypt` for `linux/amd64` and `linux/arm64`. Each
-release is tagged with its version (for example `0.8.5`); `0.8`, `0` and
+release is tagged with its version (for example `0.10.2`); `0.10`, `0` and
 `latest` point at the newest release of their line. `main` and the short
 commit SHA follow the `main` branch. A tag is applied only after every
 platform passed its smoke test and its Trivy scan and the image was signed
@@ -278,21 +278,21 @@ the CLI:
 
 ```bash
 # Verify the signature of a release image
-cosign verify ghcr.io/threatflux/fluxencrypt:0.8.5 \
+cosign verify ghcr.io/threatflux/fluxencrypt:0.10.2 \
   --certificate-identity-regexp '^https://github\.com/ThreatFlux/FluxEncrypt/\.github/workflows/docker\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
 # Generate keys and encrypt a file in the current directory
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
-  ghcr.io/threatflux/fluxencrypt:0.8.5 keygen --output-dir ./keys
+  ghcr.io/threatflux/fluxencrypt:0.10.2 keygen --output-dir ./keys
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
-  ghcr.io/threatflux/fluxencrypt:0.8.5 encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc
+  ghcr.io/threatflux/fluxencrypt:0.10.2 encrypt --key ./keys/fluxencrypt_key.pub --input document.pdf --output document.pdf.enc
 ```
 
 The [Compose example](docker/docker-compose.yml) defaults to
-`ghcr.io/threatflux/fluxencrypt:0.8.5@sha256:ad807a8e6325bb423103c103c995f237bf59e58ea9b4c699617a989507555053`,
+`ghcr.io/threatflux/fluxencrypt:0.10.2@sha256:d298d7e4f7f3c1bf2be29d155598b54de0e36b881e19fb22929c9c4863222e52`,
 the verified multi-platform release index for source
-`d2dc9bff3d3ede8ddb1125095dbd9f1fd721d55c`. The [0.8.5 image delivery](https://github.com/ThreatFlux/FluxEncrypt/actions/runs/47260119938)
+`e6844292d3aa5df0ad1461991feeb86f5b0de628`. The [0.10.2 image delivery](https://github.com/ThreatFlux/FluxEncrypt/actions/runs/52456458696)
 records both-platform smoke tests, scans, SBOMs, signing and publication.
 The [dated release and scan evidence](docs/security/dependency-security-rollup.md#released-image-and-consumer-status-2026-10-31)
 retains the 2026-10-31 checkpoint and its scanner limits. Run from `docker/`:
