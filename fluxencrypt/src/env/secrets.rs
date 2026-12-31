@@ -6,7 +6,9 @@
 
 use crate::error::{FluxError, Result};
 use crate::keys::{PrivateKey, PublicKey};
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use base64::{
+    DecodeSliceError, Engine, decoded_len_estimate, engine::general_purpose::STANDARD as BASE64,
+};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Supported secret formats in environment variables
@@ -87,9 +89,17 @@ impl EnvSecret {
 
     /// Decode base64 string data
     fn decode_base64(value: &str) -> Result<Vec<u8>> {
-        BASE64
-            .decode(value)
-            .map_err(|e| FluxError::invalid_input(format!("Invalid base64: {}", e)))
+        // Wiped if a late error drops the bytes decoded so far.
+        let mut result = Zeroizing::new(vec![0; decoded_len_estimate(value.len())]);
+        let length = BASE64
+            .decode_slice(value, &mut result)
+            .map_err(|error| match error {
+                DecodeSliceError::DecodeError(e) => e.to_string(),
+                DecodeSliceError::OutputSliceTooSmall => error.to_string(),
+            })
+            .map_err(|e| FluxError::invalid_input(format!("Invalid base64: {}", e)))?;
+        result.truncate(length);
+        Ok(std::mem::take(&mut *result))
     }
 
     /// Decode hexadecimal string data
@@ -99,7 +109,9 @@ impl EnvSecret {
             return Err(FluxError::invalid_input("Hex string must have even length"));
         }
 
-        let mut result = Vec::with_capacity(clean_value.len() / 2);
+        // Wiped if a late error drops the bytes decoded so far. The capacity is
+        // exact, so growth leaves no copy behind.
+        let mut result = Zeroizing::new(Vec::with_capacity(clean_value.len() / 2));
         for chunk in clean_value.as_bytes().chunks(2) {
             let hex_str = std::str::from_utf8(chunk)
                 .map_err(|_| FluxError::invalid_input("Invalid hex characters"))?;
@@ -107,7 +119,7 @@ impl EnvSecret {
                 .map_err(|_| FluxError::invalid_input("Invalid hex characters"))?;
             result.push(byte);
         }
-        Ok(result)
+        Ok(std::mem::take(&mut *result))
     }
 
     /// Decode PEM format data
@@ -170,7 +182,12 @@ impl EnvSecret {
 
     /// Convert the secret to a string (if it contains valid UTF-8)
     pub fn as_string(&self) -> Result<String> {
-        String::from_utf8(self.data.clone())
+        self.as_str().map(str::to_owned)
+    }
+
+    /// Validate the data in place, so that a failure copies nothing.
+    fn as_str(&self) -> Result<&str> {
+        std::str::from_utf8(&self.data)
             .map_err(|e| FluxError::invalid_input(format!("Secret contains invalid UTF-8: {}", e)))
     }
 
@@ -179,13 +196,12 @@ impl EnvSecret {
         match self.format {
             SecretFormat::Pem => {
                 // Parse PEM format
-                let pem_str = self.as_string()?;
-                crate::keys::parsing::parse_public_key_from_str(&pem_str)
+                crate::keys::parsing::parse_public_key_from_str(self.as_str()?)
             }
             _ => {
                 // Try to parse as PEM first, then other formats
-                if let Ok(pem_str) = self.as_string()
-                    && let Ok(key) = crate::keys::parsing::parse_public_key_from_str(&pem_str)
+                if let Ok(pem_str) = self.as_str()
+                    && let Ok(key) = crate::keys::parsing::parse_public_key_from_str(pem_str)
                 {
                     return Ok(key);
                 }
@@ -203,13 +219,12 @@ impl EnvSecret {
         match self.format {
             SecretFormat::Pem => {
                 // Parse PEM format
-                let pem_str = Zeroizing::new(self.as_string()?);
-                crate::keys::parsing::parse_private_key_from_str(&pem_str)
+                crate::keys::parsing::parse_private_key_from_str(self.as_str()?)
             }
             _ => {
                 // Try to parse as PEM first, then other formats
-                if let Ok(pem_str) = self.as_string().map(Zeroizing::new)
-                    && let Ok(key) = crate::keys::parsing::parse_private_key_from_str(&pem_str)
+                if let Ok(pem_str) = self.as_str()
+                    && let Ok(key) = crate::keys::parsing::parse_private_key_from_str(pem_str)
                 {
                     return Ok(key);
                 }
