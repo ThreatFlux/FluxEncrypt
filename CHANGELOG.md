@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key in base64.
 - Encryption and decryption refuse an output that would replace the configuration
   file or a key file that the settings, the environment or the command line name.
-  `fluxencrypt::stream::would_replace` makes the comparison.
+  `fluxencrypt::stream::would_replace` makes the comparison. If the system cannot
+  tell which file a key is, an existing output is refused with that reason.
+  `BatchProcessor::output_path` gives the output that a batch writes for an input.
 - `FileStreamCipher` and the commands that use it refuse an output that would
   replace the input. They emptied the file before they read it.
 - `config set` and `config init` read a file first whose path becomes valid only

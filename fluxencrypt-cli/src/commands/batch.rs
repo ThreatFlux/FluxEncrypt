@@ -2,7 +2,7 @@
 
 use crate::commands::{
     CommandResult,
-    config::Settings,
+    config::{Settings, check_protected_files},
     v2::{PrivateKeyInput, PublicKeyInput},
 };
 
@@ -276,9 +276,11 @@ fn check_legacy_outputs(
 ) -> CommandResult {
     let output_dir = PathBuf::from(&options.output_dir);
     processor.check_outputs(inputs, skipped, output_dir.clone(), batch_config)?;
-    processor
-        .check_outputs(inputs, &options.files_in_use, output_dir, batch_config)
-        .map_err(|e| anyhow::anyhow!("The batch would replace a key or configuration file. {e}"))
+    for input in inputs {
+        let output = processor.output_path(input, &output_dir, batch_config);
+        check_protected_files(&output, &options.files_in_use)?;
+    }
+    Ok(())
 }
 
 /// Files that failed, with the reason.

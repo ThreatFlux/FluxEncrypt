@@ -462,21 +462,21 @@ impl BatchProcessor {
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
-            let output_path = self.build_output_path(input_path, output_dir, batch_config);
+            let output_path = self.output_path(input_path, output_dir, batch_config);
             files.add_output(&output_path)?;
             file_pairs.push((input_path.to_path_buf(), output_path));
         }
         Ok(file_pairs)
     }
 
-    /// Build output path for a file
-    fn build_output_path(
+    /// The path of the output that a batch writes for an input
+    pub fn output_path(
         &self,
         input_path: &Path,
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> PathBuf {
-        let file_name = input_path.file_name().unwrap().to_string_lossy();
+        let file_name = input_path.file_name().unwrap_or_default().to_string_lossy();
 
         let output_name = if let Some(pattern) = &batch_config.output_pattern {
             pattern.replace("{name}", &file_name)
@@ -965,7 +965,7 @@ mod tests {
         let input = Path::new("/path/to/file.txt");
         let output_dir = Path::new("/output");
 
-        let output_path = processor.build_output_path(input, output_dir, &config);
+        let output_path = processor.output_path(input, output_dir, &config);
 
         // Should preserve structure and add .enc extension
         assert!(output_path.to_string_lossy().contains("file.txt.enc"));
@@ -979,7 +979,7 @@ mod tests {
         let input = Path::new("/etc/passwd");
         let output_dir = Path::new("/safe/output");
 
-        let output_path = processor.build_output_path(input, output_dir, &config);
+        let output_path = processor.output_path(input, output_dir, &config);
 
         assert_eq!(output_path, Path::new("/safe/output/etc/passwd.enc"));
     }
@@ -992,7 +992,7 @@ mod tests {
         let input = Path::new("../secrets/../../passwd");
         let output_dir = Path::new("/safe/output");
 
-        let output_path = processor.build_output_path(input, output_dir, &config);
+        let output_path = processor.output_path(input, output_dir, &config);
 
         assert_eq!(output_path, Path::new("/safe/output/secrets/passwd.enc"));
     }

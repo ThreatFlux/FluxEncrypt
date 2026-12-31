@@ -36,6 +36,12 @@ fn key_in_reach() -> Sandbox {
     sandbox
 }
 
+/// One diagnosis for an output that would replace a key or the settings
+fn names_a_key() -> impl Predicate<str> {
+    predicate::str::contains("Error: Output path would replace a key or configuration file: ")
+        .and(predicate::str::contains("overlaps").not())
+}
+
 const ALIASES: &[&str] = if cfg!(unix) {
     &["keys", "hard", "link", "new/../keys"]
 } else {
@@ -68,7 +74,7 @@ fn a_legacy_batch_does_not_replace_its_key_or_settings() {
             ] {
                 run(arguments, input, output)
                     .failure()
-                    .stderr(predicate::str::contains("key or configuration file"));
+                    .stderr(names_a_key());
             }
         }
     }
@@ -94,7 +100,7 @@ fn a_batch_does_not_replace_a_key_from_the_environment() {
         .arg("--flatten")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("key or configuration file"));
+        .stderr(names_a_key());
     assert_eq!(fs::read(sandbox.path("keys/report.enc")).unwrap(), key);
 }
 
@@ -122,7 +128,7 @@ fn single_file_commands_do_not_replace_a_key_or_settings() {
                     .args(["--output", &format!("{folder}/{name}")])
                     .assert()
                     .failure()
-                    .stderr(predicate::str::contains("key or configuration file"));
+                    .stderr(names_a_key());
             }
         }
     }
@@ -174,7 +180,7 @@ fn a_key_that_is_stored_with_a_missing_folder_in_its_path_is_not_replaced() {
                 .args(arguments)
                 .assert()
                 .failure()
-                .stderr(predicate::str::contains("key or configuration file"));
+                .stderr(names_a_key());
         };
         run(sandbox.configured());
         let mut from_environment = sandbox.unconfigured();
@@ -267,10 +273,50 @@ fn an_unreadable_key_is_not_replaced() {
             .args(output)
             .assert()
             .failure()
-            .stderr(predicate::str::contains("key or configuration file"));
+            .stderr(names_a_key());
     }
     set_mode(0o600);
     assert_eq!(fs::read(&key).unwrap(), before);
+}
+
+// A link that leads to itself exists, but the system cannot tell which file it is.
+#[cfg(unix)]
+#[test]
+fn a_key_that_cannot_be_examined_is_not_reported_as_replaced() {
+    let sandbox = key_in_reach();
+    std::os::unix::fs::symlink("loop", sandbox.path("loop")).unwrap();
+    fs::create_dir(sandbox.path("out")).unwrap();
+    fs::write(sandbox.path("out/report.enc"), "old").unwrap();
+    let batch = ["--output-dir=out", "--output-pattern={name}", "--flatten"];
+    let commands: [(&str, &str, &[&str]); 3] = [
+        ("encrypt", "--input", &["--output=out/report.enc"]),
+        ("stream-encrypt", "--input", &["--output=out/report.enc"]),
+        ("batch-encrypt", "--input-dir", &batch),
+    ];
+    for (command, input, output) in commands {
+        let run = |settings: &str| {
+            sandbox.write_settings(settings);
+            sandbox
+                .configured()
+                .args([command, "--key", "legacy.pub", input, "in/report.enc"])
+                .args(output)
+                .assert()
+                .failure()
+        };
+        run(r#"{"default_private_key": "loop"}"#).stderr(
+            predicate::str::contains("Error: Cannot tell whether out/report.enc would replace")
+                .and(predicate::str::contains("key or configuration file"))
+                .and(predicate::str::contains("Output path").not()),
+        );
+        // A key that would certainly be replaced is named first
+        run(r#"{"default_private_key": "loop", "default_public_key": "out/report.enc"}"#)
+            .stderr(names_a_key());
+        assert_eq!(
+            fs::read(sandbox.path("out/report.enc")).unwrap(),
+            b"old",
+            "{command}"
+        );
+    }
 }
 
 #[test]

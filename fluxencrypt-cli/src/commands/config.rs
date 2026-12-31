@@ -114,6 +114,30 @@ impl Default for Settings {
     }
 }
 
+/// Refuse an output that would replace one of the `files`, which are keys or the
+/// configuration file, or where it is not possible to tell.
+pub fn check_protected_files(output: &Path, files: &[PathBuf]) -> CommandResult {
+    let mut unknown = None;
+    for file in files {
+        match would_replace(output, file) {
+            Ok(false) => {}
+            Ok(true) => anyhow::bail!(
+                "Output path would replace a key or configuration file: {}",
+                output.display()
+            ),
+            Err(error) => unknown = Some((file, error)),
+        }
+    }
+    if let Some((file, error)) = unknown {
+        anyhow::bail!(
+            "Cannot tell whether {} would replace the key or configuration file {}: {error}",
+            output.display(),
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 impl Settings {
     /// Read and validate the file named by `--config`, or the one in the user's
     /// configuration directory if there is one.
@@ -202,14 +226,7 @@ impl Settings {
         let Some(output) = output else {
             return Ok(());
         };
-        for file in self.files_in_use(keys) {
-            if would_replace(Path::new(output), &file)? {
-                return Err(anyhow::anyhow!(
-                    "Output path would replace a key or configuration file: {output}"
-                ));
-            }
-        }
-        Ok(())
+        check_protected_files(Path::new(output), &self.files_in_use(keys))
     }
 
     pub fn required_output_dir(&self, flag: Option<String>) -> anyhow::Result<String> {
