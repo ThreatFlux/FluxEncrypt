@@ -435,6 +435,7 @@ impl BatchProcessor {
     /// [`encrypt_files`](Self::encrypt_files) and
     /// [`decrypt_files`](Self::decrypt_files) do this for the files they are given.
     /// Call it first if the batch leaves out `other_files` that have to survive.
+    /// An input counts also if it does not exist, one of `other_files` only if it does.
     ///
     /// # Errors
     /// Returns an error that names the first output that overlaps another file, or
@@ -459,7 +460,7 @@ impl BatchProcessor {
         output_dir: &Path,
         batch_config: &BatchConfig,
     ) -> Result<Vec<(PathBuf, PathBuf)>> {
-        let mut files = FilesInUse::new(input_files.iter().chain(other_files))?;
+        let mut files = FilesInUse::new(input_files, other_files)?;
         let mut file_pairs = Vec::with_capacity(input_files.len());
         for input in input_files {
             let input_path = input.as_ref();
@@ -868,6 +869,47 @@ mod tests {
     }
 
     #[test]
+    fn test_output_that_is_a_missing_input_is_refused() {
+        let directory = tempdir().unwrap();
+        let output = directory.path().join("out");
+        std::fs::create_dir(&output).unwrap();
+        let files = ["report", "report.enc"].map(|name| output.join(name));
+        std::fs::write(&files[0], b"first").unwrap();
+        let config = BatchConfig {
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+        // Without the check, the second file would be the output of the first.
+        let [first, missing] = files.clone();
+        for files in [files, [missing.clone(), first.clone()]] {
+            for output in [output.clone(), output.join("new/..")] {
+                assert_batch_refused(&files, &output, &config, &first);
+                assert!(!missing.exists());
+                assert!(!output.join("report.enc.enc").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn test_missing_input_fails_on_its_own() {
+        let directory = tempdir().unwrap();
+        let output = directory.path().join("out");
+        let files = ["report", "missing"].map(|name| directory.path().join(name));
+        std::fs::write(&files[0], b"first").unwrap();
+        let config = BatchConfig {
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+        let keys = crate::keys::KeyPair::generate(2048).unwrap();
+        let result = BatchProcessor::sequential(Config::default())
+            .encrypt_files(&files, output.clone(), keys.public_key(), &config, None)
+            .unwrap();
+        assert_eq!(result.processed_count, 1);
+        assert_eq!(result.failed_files[0].0, files[1]);
+        assert!(output.join("report.enc").exists());
+    }
+
+    #[test]
     fn test_other_files_are_protected_but_get_no_output() {
         let directory = tempdir().unwrap();
         let [file, other] = ["one", "two"].map(|folder| {
@@ -894,6 +936,9 @@ mod tests {
         check("out", std::slice::from_ref(&other)).unwrap();
         check("two", &[]).unwrap();
         check("two", std::slice::from_ref(&other)).unwrap_err();
+        // A file that does not exist has nothing to lose.
+        std::fs::remove_file(&other).unwrap();
+        check("two", std::slice::from_ref(&other)).unwrap();
     }
 
     #[test]

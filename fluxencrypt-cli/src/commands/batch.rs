@@ -8,12 +8,12 @@ use crate::commands::{
 
 // Type alias for complex progress callback type
 type ProgressCallback = Box<dyn Fn(u64, u64) + Send + Sync>;
+use crate::utils::{parse_private_key_data, parse_public_key_data};
 use clap::Args;
 use colored::*;
 use fluxencrypt::{
     RecipientPrivateKey, RecipientPublicKey, V2Cipher,
     config::Config,
-    keys::parsing::KeyParser,
     stream::batch::{BatchConfig, BatchProcessor, BatchResult},
 };
 use glob::glob;
@@ -174,7 +174,7 @@ fn execute_legacy_encrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
     let start_time = Instant::now();
 
     // Load key and find files
-    let public_key = load_public_key(key_data)
+    let public_key = parse_public_key_data(key_data)
         .map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))?;
     let input_files = prepare_input_files(
         &options.input_dir,
@@ -218,7 +218,7 @@ fn execute_legacy_decrypt(options: &BatchOptions, key_data: &[u8]) -> CommandRes
     let start_time = Instant::now();
 
     // Load key and find files
-    let private_key = load_private_key(key_data)
+    let private_key = parse_private_key_data(key_data, None)
         .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))?;
     let input_files = prepare_decrypt_input_files(
         &options.input_dir,
@@ -541,32 +541,6 @@ fn v2_paths(
         paths.push((input.clone(), output));
     }
     Ok(paths)
-}
-
-fn load_public_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_public_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
-}
-
-fn load_private_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_private_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
 }
 
 fn find_input_files(

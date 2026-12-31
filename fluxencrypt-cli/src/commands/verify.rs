@@ -1,10 +1,11 @@
 //! Verify command implementation.
 
 use crate::commands::{CommandResult, config::Settings};
+use crate::utils::parse_private_key_data;
 use base64::Engine as _;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{cryptum, keys::parsing::KeyParser};
+use fluxencrypt::cryptum;
 use std::fs;
 use std::io::{BufReader, Cursor, Read};
 use std::time::Instant;
@@ -280,16 +281,7 @@ fn load_private_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::Private
     let key_data = fs::read(key_path)
         .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
 
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(&key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_private_key(&key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
+    parse_private_key_data(&key_data, None)
 }
 
 fn display_verification_results(

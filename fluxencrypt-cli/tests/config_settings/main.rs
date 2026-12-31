@@ -2,6 +2,7 @@
 //! that flags override.
 
 mod batch;
+mod key_formats;
 mod protected_files;
 mod sandbox;
 

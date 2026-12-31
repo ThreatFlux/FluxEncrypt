@@ -5,11 +5,11 @@ use crate::commands::{
     config::Settings,
     v2::{PrivateKeyInput, PublicKeyInput},
 };
+use crate::utils::{parse_private_key_data, parse_public_key_data};
 use clap::Args;
 use colored::*;
 use fluxencrypt::{
-    RecipientPrivateKey, RecipientPublicKey, V2Cipher, config::Config, keys::parsing::KeyParser,
-    stream::FileStreamCipher,
+    RecipientPrivateKey, RecipientPublicKey, V2Cipher, config::Config, stream::FileStreamCipher,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
@@ -229,32 +229,6 @@ fn open_legacy_stream(input: &str) -> anyhow::Result<(impl Read + use<>, u64)> {
     Ok((prefix.chain(input_file), file_size))
 }
 
-fn load_public_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_public_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
-}
-
-fn load_private_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_private_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
-}
-
 fn display_operation_results(
     operation: &str,
     bytes_processed: u64,
@@ -339,14 +313,15 @@ fn validate_stream_input(input_path: &str) -> CommandResult {
 
 /// Load public key for stream encryption
 fn load_stream_public_key(key_data: &[u8]) -> Result<fluxencrypt::keys::PublicKey, anyhow::Error> {
-    load_public_key(key_data).map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))
+    parse_public_key_data(key_data).map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))
 }
 
 /// Load private key for stream decryption
 fn load_stream_private_key(
     key_data: &[u8],
 ) -> Result<fluxencrypt::keys::PrivateKey, anyhow::Error> {
-    load_private_key(key_data).map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))
+    parse_private_key_data(key_data, None)
+        .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))
 }
 
 /// Get file size for stream processing

@@ -1,6 +1,7 @@
 //! Info command implementation.
 
 use crate::commands::{CommandResult, config::Settings};
+use crate::utils::decode_key_data;
 use clap::Args;
 use colored::*;
 use fluxencrypt::keys::parsing::{KeyFormat, KeyParser};
@@ -137,15 +138,16 @@ fn determine_file_type(data: &[u8], cmd: &InfoCommand) -> CommandResult {
         println!("Private key material is never displayed");
         return Ok(());
     }
-    if let Ok(encoded) = std::str::from_utf8(data) {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        if let Ok(decoded) = STANDARD.decode(encoded.trim()) {
-            let decoded = Zeroizing::new(decoded);
-            if decoded.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
-                return determine_file_type(&decoded, cmd);
-            }
-        }
+    // `keygen --base64` writes both kinds of key like this
+    let decoded = decode_key_data(data);
+    if decoded.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
+        return determine_file_type(&decoded, cmd);
     }
+    let data = if decoded.starts_with(b"-----BEGIN") {
+        &decoded
+    } else {
+        data
+    };
     let parser = KeyParser::new();
 
     // Try to detect as a key file first

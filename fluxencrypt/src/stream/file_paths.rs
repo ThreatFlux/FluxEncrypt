@@ -53,16 +53,20 @@ pub(super) struct FilesInUse {
 }
 
 impl FilesInUse {
-    pub(super) fn new(files: impl Iterator<Item = impl AsRef<Path>>) -> Result<Self> {
+    /// Reserve the inputs, also those that do not exist, because no output may
+    /// become one. Of the other files, only an existing one can be replaced.
+    pub(super) fn new<P: AsRef<Path>>(inputs: &[P], other_files: &[P]) -> Result<Self> {
         let mut in_use = Self {
             paths: HashSet::new(),
             identities: HashSet::new(),
             unknown: None,
         };
-        for file in files {
+        let inputs = inputs.iter().map(|file| (file, true));
+        let other_files = other_files.iter().map(|file| (file, false));
+        for (file, is_input) in inputs.chain(other_files) {
             let path = resolve_file(file.as_ref())?.path;
             let identity = file_identity(&path);
-            if is_missing(&identity) {
+            if !is_input && is_missing(&identity) {
                 continue;
             }
             in_use.paths.insert(path_key(&path));

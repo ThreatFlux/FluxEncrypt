@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output whose path uses a link to a missing file or folder is refused, because
   the batch could create the target. `BatchProcessor::check_outputs`
   runs the same check on its own.
+- The batch and stream commands and `verify` read legacy RSA keys from
+  `keygen --legacy-rsa --base64`, and `info` recognises them. Only `encrypt` and
+  `decrypt` did. `decrypt` also reads DER private keys, like the other commands.
 - Encryption and decryption refuse an output that would replace the configuration
   file or a key file that the settings, the environment or the command line name.
   `fluxencrypt::stream::would_replace` makes the comparison.
