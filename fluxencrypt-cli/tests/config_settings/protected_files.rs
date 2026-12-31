@@ -207,6 +207,34 @@ fn an_unused_key_does_not_stop_other_outputs() {
     }
 }
 
+#[test]
+fn an_empty_variable_names_no_key() {
+    let sandbox = key_in_reach();
+    sandbox.write_settings(r#"{"default_public_key": "legacy.pub"}"#);
+    let commands: [&[&str]; 3] = [
+        &["encrypt", "--input=message", "--output=one"],
+        &["stream-encrypt", "--input=message", "--output=two"],
+        &[
+            "batch-encrypt",
+            "--input-dir=in/report.enc",
+            "--output-dir=three",
+        ],
+    ];
+    for arguments in commands {
+        // With the key from the command line, and with the stored one
+        for key in [&["--key", "legacy.pub"][..], &[]] {
+            sandbox
+                .configured()
+                .env("FLUXENCRYPT_PUBLIC_KEY", "")
+                .env("FLUXENCRYPT_PRIVATE_KEY", "")
+                .args(arguments)
+                .args(key)
+                .assert()
+                .success();
+        }
+    }
+}
+
 // A file can be writable although nobody may read it.
 #[cfg(unix)]
 #[test]

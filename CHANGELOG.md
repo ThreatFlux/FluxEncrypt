@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The batch and stream commands read `FLUXENCRYPT_PUBLIC_KEY` or
   `FLUXENCRYPT_PRIVATE_KEY` when `--key` is not given, as `encrypt` and `decrypt`
-  do.
+  do. An empty variable counts as not set if a key is stored.
 - `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
   can override a stored setting.
 

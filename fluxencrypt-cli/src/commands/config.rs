@@ -186,6 +186,8 @@ impl Settings {
             error.is_none_or(|error| error.kind() != ErrorKind::InvalidFilename)
         }));
         files.extend(keys.into_iter().map(PathBuf::from));
+        // An empty variable or argument names no file
+        files.retain(|file| !file.as_os_str().is_empty());
         // They stay on the list even if they do not seem to exist: creating a folder can
         // make a path such as `new/../key.pem` lead to a file.
         files
@@ -282,7 +284,7 @@ fn key_or_env(
     variable: &str,
     stored: impl Fn() -> Option<String>,
 ) -> Option<String> {
-    if flag.is_some() || std::env::var_os(variable).is_some() {
+    if flag.is_some() || std::env::var_os(variable).is_some_and(|value| !value.is_empty()) {
         return flag;
     }
     stored()
