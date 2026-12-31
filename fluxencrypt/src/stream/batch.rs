@@ -81,22 +81,49 @@ fn name_failed_file(mut error: FluxError, input: &Path, output: &Path) -> FluxEr
     error
 }
 
-/// One path for all spellings of a file, which need not exist yet: links and `..`
-/// are followed as far as the file system has them. It also leads to the file while
-/// a folder before `..` in `path` is still missing, which the batch may create.
-fn resolve_file(path: &Path) -> std::io::Result<PathBuf> {
+/// Where a path leads, for all spellings of a file, which need not exist yet
+struct ResolvedPath {
+    path: PathBuf,
+    /// The path goes through a link whose target does not exist. The batch may
+    /// create it, and then the link leads to `path`.
+    dangling_link: bool,
+}
+
+/// Follow links and `..`. A missing folder counts as an ordinary one, because the
+/// batch may create it.
+fn resolve_file(path: &Path) -> std::io::Result<ResolvedPath> {
+    const MAX_LINKS: usize = 40;
+
+    fn parts(path: &Path) -> impl Iterator<Item = PathBuf> {
+        path.components().rev().map(|part| part.as_os_str().into())
+    }
+
     let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        if component == Component::ParentDir {
-            resolved.pop();
-            continue;
+    let mut links = 0;
+    let mut rest: Vec<_> = parts(&std::path::absolute(path)?).collect();
+    while let Some(part) = rest.pop() {
+        match part.components().next() {
+            Some(Component::ParentDir) => {
+                resolved.pop();
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            Some(_) => resolved.push(part),
         }
-        resolved.push(component);
         if let Ok(existing) = std::fs::canonicalize(&resolved) {
             resolved = existing;
+        } else if let Ok(target) = std::fs::read_link(&resolved) {
+            links += 1;
+            if links <= MAX_LINKS {
+                resolved.pop();
+                rest.extend(parts(&target));
+            }
         }
     }
-    Ok(resolved)
+    Ok(ResolvedPath {
+        path: resolved,
+        dangling_link: links > 0,
+    })
 }
 
 /// What to compare for a resolved path, because these systems usually treat names
@@ -125,11 +152,6 @@ fn file_identity(path: &Path) -> Option<same_file::Handle> {
 #[cfg(not(any(unix, windows)))]
 fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
-}
-
-/// Check for a link to a file that does not exist, which hides the real output
-fn is_dangling_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) && !path.exists()
 }
 
 impl BatchProcessor {
@@ -482,7 +504,7 @@ impl BatchProcessor {
     ///
     /// # Errors
     /// Returns an error that names the first output that overlaps another file, or
-    /// that is a link to a file that does not exist.
+    /// whose path uses a link to a file or folder that does not exist.
     pub fn check_outputs<P: AsRef<Path>>(
         &self,
         input_files: &[P],
@@ -506,7 +528,7 @@ impl BatchProcessor {
         let sources = input_files
             .iter()
             .chain(other_files)
-            .map(|source| resolve_file(source.as_ref()))
+            .map(|source| Ok(resolve_file(source.as_ref())?.path))
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut used: HashSet<_> = sources.iter().map(|source| path_key(source)).collect();
         let mut identities: HashSet<_> = sources
@@ -518,15 +540,15 @@ impl BatchProcessor {
             let input_path = input.as_ref();
             let output_path = self.build_output_path(input_path, output_dir, batch_config);
             let resolved = resolve_file(&output_path)?;
-            if is_dangling_link(&resolved) {
+            if resolved.dangling_link {
                 return Err(FluxError::invalid_input(format!(
-                    "Output path is a link to a file that does not exist: {}",
+                    "Output path uses a link to a file or folder that does not exist: {}",
                     output_path.display()
                 )));
             }
-            let is_new_path = used.insert(path_key(&resolved));
+            let is_new_path = used.insert(path_key(&resolved.path));
             let is_new_file =
-                file_identity(&resolved).is_none_or(|identity| identities.insert(identity));
+                file_identity(&resolved.path).is_none_or(|identity| identities.insert(identity));
             if !(is_new_path && is_new_file) {
                 return Err(FluxError::invalid_input(format!(
                     "Output path overlaps an input or another output: {}",
@@ -835,6 +857,44 @@ mod tests {
             });
             assert!(most <= limit, "decrypted {most} files at once, not {limit}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_folder_link_that_the_batch_makes_valid_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let input_dir = directory.path().join("in");
+        std::fs::create_dir(&input_dir).unwrap();
+        let file = input_dir.join("report");
+        std::fs::write(&file, b"first").unwrap();
+        // Both lead to the input folder once the batch has created `new`.
+        let created = directory.path().join("new");
+        let alias = directory.path().join("alias");
+        symlink("new/../in", &alias).unwrap();
+        let second_alias = directory.path().join("second-alias");
+        symlink("alias", &second_alias).unwrap();
+        let config = BatchConfig {
+            output_pattern: Some("{name}".to_string()),
+            preserve_structure: false,
+            ..BatchConfig::default()
+        };
+        let files = [file.clone()];
+        for link in ["alias", "second-alias", "alias/deeper/.."] {
+            assert_batch_refused(&files, &created.join("..").join(link), &config, &file);
+            assert!(!created.exists());
+        }
+        for link in [&alias, &second_alias] {
+            let files = [link.join("report")];
+            assert_batch_refused(&files, &created.join("../in"), &config, &file);
+            assert!(!created.exists());
+        }
+
+        // A link that leads back to itself has no target at all.
+        let endless = directory.path().join("endless");
+        symlink("endless", &endless).unwrap();
+        assert_batch_refused(&files, &endless, &config, &file);
     }
 
     #[cfg(unix)]
