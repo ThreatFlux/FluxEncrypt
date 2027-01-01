@@ -15,7 +15,7 @@ readme = "../README.md"
 
 [dependencies]
 # Core FluxEncrypt library
-fluxencrypt = { version = "0.10.2", path = "../fluxencrypt", features = ["serde"] }
+fluxencrypt = { version = "0.10.3", path = "../fluxencrypt", features = ["serde"] }
 
 # Async runtime
 tokio = { workspace = true }
