@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2027-01-01
+
 ### Fixed
 
 - The CLI's `--config` option selects the configuration file. It was accepted
@@ -67,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   do. An empty variable counts as not set if a key is stored.
 - `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
   can override a stored setting.
+- The dependency requirements are raised to `subtle` 2.6.1, `serde_json` 1.0.158 and
+  `thiserror` 2.0.28. The SDK now uses `same-file` 1.0.6 to compare files.
 
 ## [0.10.0]
 
