@@ -81,7 +81,7 @@ Releases are automated. Do not bump the version by hand in a pull request.
    changed dependency requirement in a published crate leads to at least a patch
    release.
 2. An owner reviews and merges it. When CI and Security Audit pass on that exact
-   merge commit, and it is still the head of `main`, the workflow tags it.
+   merge commit, the workflow tags it, also if `main` has moved on by then.
 3. The tag starts `release.yml`, which builds the CLI for six targets, attaches
    CycloneDX SBOMs, and publishes `fluxencrypt`, `fluxencrypt-async` and
    `fluxencrypt-cli` to crates.io through trusted publishing. Versions already on
@@ -100,8 +100,12 @@ gh workflow run release.yml -f version=X.Y.Z -f dry_run=true
 
 ### Recovering an untagged version
 
-If another change reaches `main` before the merged version bump is tagged, the
-workflow refuses to release the new commit. Open a replacement pull request:
+A merged version bump stays untagged if CI or Security Audit fails on its merge
+commit. The Auto Release run then names the version and fails. It only warns if
+both checks also started for a newer commit on `main`. If the failure was
+temporary, rerun the failed check. If a fix has to reach `main`, the workflow
+refuses to tag the new commit with the old version bump. Open a replacement pull
+request:
 
 1. Review everything since the last tag and choose the version.
 2. Create the branch `release/recover-vX.Y.Z` in this repository from the current
