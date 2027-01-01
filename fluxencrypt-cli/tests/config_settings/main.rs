@@ -111,56 +111,53 @@ fn config_show_and_reset_accept_a_missing_file() {
     }
 }
 
-/// The command that the output suggests with "Run `...` to".
-fn suggested(output: &assert_cmd::assert::Assert) -> String {
-    let text = String::from_utf8(output.get_output().stdout.clone()).unwrap();
-    let hint = text.split_once("Run `").expect(&text).1;
-    hint.split_once("` to ").expect(&text).0.to_string()
+/// The standard output. PowerShell can change the symbols in it.
+fn printed(output: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&output.get_output().stdout).into_owned()
 }
 
-/// The arguments that a shell passes on when it runs `command`.
-#[cfg(unix)]
-fn shell_arguments(command: &str) -> Vec<String> {
-    let script = format!("set -- {command}; shift; printf '%s\\n' \"$@\"");
-    let output = std::process::Command::new("sh")
-        .args(["-c", &script])
-        .output()
-        .unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
-    text.lines().map(str::to_string).collect()
+/// The command that the output suggests with "Run `...` to".
+fn suggested(output: &assert_cmd::assert::Assert) -> String {
+    let text = printed(output);
+    let hint = text.split_once("Run `").expect(&text).1;
+    hint.split_once("` to ").expect(&text).0.to_string()
 }
 
 #[test]
 fn config_hints_name_the_file_of_the_config_flag() {
     let sandbox = Sandbox::new();
-    for (path, quoted) in [
-        ("missing.json", "missing.json"),
-        ("my settings.json", "'my settings.json'"),
-        #[cfg(unix)]
-        ("it's $HOME `x`.json", r"'it'\''s $HOME `x`.json'"),
-        ("-settings.json", "-settings.json"),
+    for (path, is_quoted) in [
+        ("missing.json", false),
+        ("-settings.json", false),
+        ("my settings.json", true),
+        ("settings $PID.json", true),
+        ("it's $HOME `x`.json", true),
     ] {
-        let quoted = if cfg!(windows) {
-            quoted.replace('\'', "\"")
+        let apostrophe = if cfg!(windows) { "''" } else { r"'\''" };
+        let quoted = if is_quoted {
+            format!("'{}'", path.replace('\'', apostrophe))
         } else {
-            quoted.to_string()
-        };
-        let flag = format!("--config={path}");
-        let run = |action| {
-            let arguments = [flag.as_str(), "config", action];
-            sandbox.cli().args(arguments).assert().success()
+            path.to_string()
         };
         let command = |action| format!("fluxencrypt-cli --config={quoted} config {action}");
 
-        assert_eq!(suggested(&run("show")), command("init"));
+        let show = sandbox
+            .cli()
+            .args([&format!("--config={path}"), "config", "show"])
+            .assert()
+            .success();
+        assert_eq!(suggested(&show), command("init"));
         assert!(!sandbox.path(path).exists());
-        #[cfg(unix)]
-        assert_eq!(shell_arguments(&command("init")), [&flag, "config", "init"]);
-        assert_eq!(suggested(&run("init")), command("show"));
+
+        // Each suggestion runs in the shell it is meant for
+        let init = sandbox.shell(&suggested(&show)).assert().success();
+        assert_eq!(suggested(&init), command("show"));
         assert!(sandbox.path(path).exists());
-        run("show").stdout(predicate::str::contains("Configuration file: "));
+        let show = sandbox.shell(&suggested(&init)).assert().success();
+        let text = printed(&show);
+        assert!(text.contains(&format!("file: {path}")), "{text}");
     }
-    assert!(!sandbox.path("home").exists());
+    assert!(!sandbox.path("home/fluxencrypt").exists());
 }
 
 /// Windows takes the default location from the system.

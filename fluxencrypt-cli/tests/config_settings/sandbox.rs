@@ -32,7 +32,32 @@ impl Sandbox {
 
     /// The CLI with its working and home directories inside the sandbox.
     pub fn cli(&self) -> Command {
-        let mut command = Command::cargo_bin("fluxencrypt-cli").unwrap();
+        self.inside(Command::cargo_bin("fluxencrypt-cli").unwrap())
+    }
+
+    /// A command line that runs the CLI by its name: in PowerShell on Windows, or else in
+    /// a POSIX shell.
+    pub fn shell(&self, line: &str) -> Command {
+        let (shell, arguments) = if cfg!(windows) {
+            (
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command"][..],
+            )
+        } else {
+            ("sh", &["-c"][..])
+        };
+        let program = assert_cmd::cargo::cargo_bin("fluxencrypt-cli");
+        let mut path = vec![program.parent().unwrap().to_path_buf()];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let mut command = self.inside(Command::new(shell));
+        command
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .args(arguments)
+            .arg(line);
+        command
+    }
+
+    fn inside(&self, mut command: Command) -> Command {
         command
             .current_dir(self.dir.path())
             .env("HOME", self.path("home"))

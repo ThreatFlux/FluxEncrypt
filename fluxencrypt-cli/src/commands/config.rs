@@ -373,23 +373,30 @@ fn config_command(explicit: Option<&str>, action: &str) -> String {
     match explicit {
         Some(path) => format!(
             "fluxencrypt-cli --config={} config {action}",
-            shell_quoted(path)
+            shell_quoted(path, cfg!(windows))
         ),
         None => format!("fluxencrypt-cli config {action}"),
     }
 }
 
-/// Quote a path if a shell could split or change it.
-fn shell_quoted(path: &str) -> String {
+/// Quote a path if the shell could split or change it: PowerShell on Windows, or else a
+/// POSIX shell.
+fn shell_quoted(path: &str, is_powershell: bool) -> String {
     let is_plain = |c: char| c.is_alphanumeric() || "/._-+:".contains(c);
     if !path.is_empty() && path.chars().all(is_plain) {
-        path.to_string()
-    } else if cfg!(windows) {
-        // A Windows path cannot contain this quote
-        format!("\"{path}\"")
-    } else {
-        format!("'{}'", path.replace('\'', r"'\''"))
+        return path.to_string();
     }
+    let mut quoted = String::from("'");
+    for c in path.chars() {
+        match c {
+            '\'' if !is_powershell => quoted.push_str(r"'\'"),
+            // PowerShell ends the string at a curly quote too, and reads two as one
+            '\'' | '\u{2018}'..='\u{201b}' if is_powershell => quoted.push(c),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted + "'"
 }
 
 fn display_no_config_message(config_path: &Path, explicit: Option<&str>) {
@@ -797,5 +804,29 @@ fn format_bytes(bytes: u64) -> String {
         format!("{} {}", bytes, UNITS[unit_index])
     } else {
         format!("{:.1} {}", size, UNITS[unit_index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quoted;
+
+    #[test]
+    fn paths_are_quoted_for_the_shell() {
+        for (path, posix, powershell) in [
+            (
+                "dir/my-file_1.json",
+                "dir/my-file_1.json",
+                "dir/my-file_1.json",
+            ),
+            ("", "''", "''"),
+            (r"C:\a b", r"'C:\a b'", r"'C:\a b'"),
+            ("$PID.json", "'$PID.json'", "'$PID.json'"),
+            ("it's", r"'it'\''s'", "'it''s'"),
+            ("it\u{2019}s", "'it\u{2019}s'", "'it\u{2019}\u{2019}s'"),
+        ] {
+            assert_eq!(shell_quoted(path, false), posix);
+            assert_eq!(shell_quoted(path, true), powershell);
+        }
     }
 }
