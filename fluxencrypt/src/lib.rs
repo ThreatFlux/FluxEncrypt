@@ -229,13 +229,13 @@ impl CryptumBuilder {
         Self::default()
     }
 
-    /// Set the cipher suite
+    /// Set the cipher suite for legacy RSA envelopes
     pub fn cipher_suite(mut self, cipher_suite: config::CipherSuite) -> Self {
         self.config_builder = self.config_builder.cipher_suite(cipher_suite);
         self
     }
 
-    /// Set the RSA key size
+    /// Set the RSA key size (see [`Config::rsa_key_size`])
     pub fn rsa_key_size(mut self, key_size: config::RsaKeySize) -> Self {
         self.config_builder = self.config_builder.rsa_key_size(key_size);
         self
@@ -247,7 +247,7 @@ impl CryptumBuilder {
         self
     }
 
-    /// Enable or disable hardware acceleration
+    /// Set the hardware acceleration flag (see [`Config::hardware_acceleration`])
     pub fn hardware_acceleration(mut self, enable: bool) -> Self {
         self.config_builder = self.config_builder.hardware_acceleration(enable);
         self
@@ -259,7 +259,7 @@ impl CryptumBuilder {
         self
     }
 
-    /// Enable or disable secure memory
+    /// Set the secure memory flag (see [`Config::secure_memory`])
     pub fn secure_memory(mut self, enable: bool) -> Self {
         self.config_builder = self.config_builder.secure_memory(enable);
         self

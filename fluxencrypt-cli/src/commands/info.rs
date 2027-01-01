@@ -1,6 +1,7 @@
 //! Info command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
+use crate::utils::decode_key_data;
 use clap::Args;
 use colored::*;
 use fluxencrypt::keys::parsing::{KeyFormat, KeyParser};
@@ -24,7 +25,8 @@ pub struct InfoCommand {
     show_raw: bool,
 }
 
-pub fn execute(cmd: InfoCommand) -> CommandResult {
+pub fn execute(mut cmd: InfoCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
     println!("{} Analyzing file information...", "ℹ️".blue().bold());
 
     // A v2 file can be arbitrarily large; its bounded header is sufficient
@@ -136,16 +138,21 @@ fn determine_file_type(data: &[u8], cmd: &InfoCommand) -> CommandResult {
         println!("Private key material is never displayed");
         return Ok(());
     }
-    if let Ok(encoded) = std::str::from_utf8(data) {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        if let Ok(decoded) = STANDARD.decode(encoded.trim()) {
-            let decoded = Zeroizing::new(decoded);
-            if decoded.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
-                return determine_file_type(&decoded, cmd);
-            }
-        }
+    // Any key can also be in base64, as `keygen --base64` writes it
+    let decoded = decode_key_data(data);
+    if decoded.starts_with(fluxencrypt::v2::KEY_BUNDLE_MAGIC) {
+        return determine_file_type(&decoded, cmd);
     }
     let parser = KeyParser::new();
+    let is_der_key = || {
+        parser.parse_public_key(&decoded, KeyFormat::Der).is_ok()
+            || parser.parse_private_key(&decoded, KeyFormat::Der).is_ok()
+    };
+    let data = if decoded.starts_with(b"-----BEGIN") || is_der_key() {
+        &decoded
+    } else {
+        data
+    };
 
     // Try to detect as a key file first
     if let Some(format) = parser.detect_format(data) {
@@ -161,6 +168,13 @@ fn determine_file_type(data: &[u8], cmd: &InfoCommand) -> CommandResult {
     }
 
     Ok(())
+}
+
+/// A key as text, with base64 for one that is binary
+fn key_text(data: &[u8]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    std::str::from_utf8(data).map_or_else(|_| STANDARD.encode(data), ToString::to_string)
 }
 
 fn analyze_key_file(data: &[u8], format: KeyFormat, cmd: &InfoCommand) -> CommandResult {
@@ -190,7 +204,7 @@ fn analyze_key_file(data: &[u8], format: KeyFormat, cmd: &InfoCommand) -> Comman
 
         if cmd.show_raw {
             println!("\n{} Raw Key Data:", "⚠".yellow().bold());
-            println!("{}", String::from_utf8_lossy(data).dimmed());
+            println!("{}", key_text(data).dimmed());
         }
 
         return Ok(());

@@ -6,7 +6,9 @@
 
 pub mod batch;
 pub mod cipher;
+mod file_paths;
 
 // Re-export main types
 pub use batch::BatchProcessor;
 pub use cipher::{FileStreamCipher, ProgressCallback, StreamCipher};
+pub use file_paths::would_replace;

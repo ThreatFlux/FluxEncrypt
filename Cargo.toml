@@ -35,15 +35,15 @@ hybrid-array = "0.4.16"
 rand_core = "0.10.1"
 rand_chacha = "0.10.1"
 shake = "0.1.0"
-subtle = "2.6"
+subtle = "2.6.1"
 
 # Encoding and serialization
 base64 = "0.23.1"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 
 # Error handling
-thiserror = "2.0.24"
+thiserror = "2.0.28"
 anyhow = "1.0.105"
 
 # Performance and concurrency

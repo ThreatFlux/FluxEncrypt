@@ -1,9 +1,16 @@
 //! Stream command implementations.
 
-use crate::commands::CommandResult;
+use crate::commands::{
+    CommandResult,
+    config::Settings,
+    v2::{PrivateKeyInput, PublicKeyInput},
+};
+use crate::utils::{parse_private_key_data, parse_public_key_data};
 use clap::Args;
 use colored::*;
-use fluxencrypt::{V2Cipher, config::Config, keys::parsing::KeyParser, stream::FileStreamCipher};
+use fluxencrypt::{
+    RecipientPrivateKey, RecipientPublicKey, V2Cipher, config::Config, stream::FileStreamCipher,
+};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -20,17 +27,18 @@ pub struct StreamEncryptCommand {
     #[arg(short, long)]
     output: String,
 
-    /// Public key file path
+    /// Public key file path (default: FLUXENCRYPT_PUBLIC_KEY env var, then default_public_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
     /// Additional v2 public recipient key; may be repeated
     #[arg(long = "recipient")]
     recipients: Vec<String>,
 
-    /// Chunk size in bytes (default: 1MB)
-    #[arg(long, default_value = "1048576")]
-    chunk_size: usize,
+    /// V2 chunk size in bytes, at most 1048576 (default: default_chunk_size setting, then 1048576).
+    /// Legacy RSA streams always use 65536
+    #[arg(long)]
+    chunk_size: Option<usize>,
 
     /// Show detailed progress information
     #[arg(long)]
@@ -47,11 +55,11 @@ pub struct StreamDecryptCommand {
     #[arg(short, long)]
     output: String,
 
-    /// Private key file path
+    /// Private key file path (default: FLUXENCRYPT_PRIVATE_KEY env var, then default_private_key setting)
     #[arg(short, long)]
-    key: String,
+    key: Option<String>,
 
-    /// Chunk size in bytes (default: 1MB)
+    /// Has no effect; the encrypted file records its own chunk size
     #[arg(long, default_value = "1048576")]
     chunk_size: usize,
 
@@ -60,40 +68,12 @@ pub struct StreamDecryptCommand {
     verbose: bool,
 }
 
-pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_public_key(Some(&cmd.key))? {
-        Some(crate::commands::v2::PublicKeyInput::V2(key)) => {
-            validate_stream_input(&cmd.input)?;
-            let mut recipients = vec![key];
-            for path in &cmd.recipients {
-                let recipient = crate::commands::v2::public_key(Some(path))?
-                    .ok_or_else(|| anyhow::anyhow!("Expected a v2 public recipient key: {path}"))?;
-                recipients.push(recipient);
-            }
-            let config = Config::builder()
-                .stream_chunk_size(cmd.chunk_size)
-                .build()?;
-            let cipher = V2Cipher::new(config);
-            let start_time = Instant::now();
-            let bytes =
-                crate::commands::v2::encrypt_file(&cipher, &recipients, &cmd.input, &cmd.output)?;
-            if cmd.verbose {
-                display_operation_results(
-                    "Streaming Encryption",
-                    bytes,
-                    start_time.elapsed(),
-                    true,
-                    None,
-                );
-            }
-            println!(
-                "Encrypted {} to {} with v2 authenticated stream",
-                cmd.input, cmd.output
-            );
-            return Ok(());
-        }
-        Some(crate::commands::v2::PublicKeyInput::Legacy(bytes)) => bytes,
-        None => return Err(anyhow::anyhow!("Public key is required")),
+pub fn execute_encrypt(mut cmd: StreamEncryptCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    settings.check_output(Some(&cmd.output), cmd.key.iter().chain(&cmd.recipients))?;
+    let key_data = match settings.required_public_key(cmd.key.take())? {
+        PublicKeyInput::V2(key) => return encrypt_v2(&cmd, key, settings),
+        PublicKeyInput::Legacy(bytes) => bytes,
     };
     if !cmd.recipients.is_empty() {
         return Err(anyhow::anyhow!(
@@ -134,57 +114,18 @@ pub fn execute_encrypt(cmd: StreamEncryptCommand) -> CommandResult {
     Ok(())
 }
 
-pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
-    let key_data = match crate::commands::v2::selected_private_key(Some(&cmd.key))? {
-        Some(crate::commands::v2::PrivateKeyInput::V2(key)) => {
-            validate_stream_input(&cmd.input)?;
-            let start_time = Instant::now();
-            let bytes = crate::commands::v2::decrypt_file(
-                &V2Cipher::default(),
-                &key,
-                &cmd.input,
-                &cmd.output,
-            )?;
-            if cmd.verbose {
-                display_operation_results(
-                    "Streaming Decryption",
-                    bytes,
-                    start_time.elapsed(),
-                    true,
-                    None,
-                );
-            }
-            println!(
-                "Authenticated and decrypted {} to {}",
-                cmd.input, cmd.output
-            );
-            return Ok(());
-        }
-        Some(crate::commands::v2::PrivateKeyInput::Legacy(bytes)) => bytes,
-        None => return Err(anyhow::anyhow!("Private key is required")),
+pub fn execute_decrypt(mut cmd: StreamDecryptCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    settings.check_output(Some(&cmd.output), &cmd.key)?;
+    let key_data = match settings.required_private_key(cmd.key.take())? {
+        PrivateKeyInput::V2(key) => return decrypt_v2(&cmd, &key),
+        PrivateKeyInput::Legacy(bytes) => bytes,
     };
     println!("{} Starting streaming decryption...", "🔓".yellow().bold());
     let start_time = Instant::now();
 
     validate_stream_input(&cmd.input)?;
-    let mut input_file = fs::File::open(&cmd.input)?;
-    let mut magic = [0u8; 4];
-    // A legacy empty ciphertext is valid. Probe one byte first so a partial,
-    // nonempty chunk-length prefix still fails before reaching the decoder.
-    let prefix_len = match input_file.read_exact(&mut magic[..1]) {
-        Ok(()) => {
-            input_file.read_exact(&mut magic[1..])?;
-            magic.len()
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
-        Err(error) => return Err(error.into()),
-    };
-    crate::commands::v2::reject_v2_bytes(&magic[..prefix_len])?;
-    let file_size = input_file
-        .metadata()
-        .map(|metadata| metadata.len())
-        .map_err(|error| anyhow::anyhow!("Failed to read file metadata: {error}"))?;
-    let reader = Cursor::new(&magic[..prefix_len]).chain(input_file);
+    let (reader, file_size) = open_legacy_stream(&cmd.input)?;
     let private_key = load_stream_private_key(&key_data)?;
 
     print_verbose_decrypt_info_if_enabled(&cmd, file_size);
@@ -195,6 +136,7 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
 
     let bytes_processed = perform_stream_decryption(
         &cipher,
+        &cmd.input,
         reader,
         &cmd.output,
         &private_key,
@@ -214,30 +156,77 @@ pub fn execute_decrypt(cmd: StreamDecryptCommand) -> CommandResult {
     Ok(())
 }
 
-fn load_public_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PublicKey> {
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_public_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
+fn encrypt_v2(
+    cmd: &StreamEncryptCommand,
+    key: RecipientPublicKey,
+    settings: &Settings,
+) -> CommandResult {
+    validate_stream_input(&cmd.input)?;
+    let recipients = crate::commands::encrypt::v2_recipients(key, &cmd.recipients)?;
+    let config = Config::builder()
+        .stream_chunk_size(cmd.chunk_size.unwrap_or_else(|| settings.chunk_size()))
+        .build()?;
+    let cipher = V2Cipher::new(config);
+    let start_time = Instant::now();
+    let bytes = crate::commands::v2::encrypt_file(&cipher, &recipients, &cmd.input, &cmd.output)?;
+    if cmd.verbose {
+        display_operation_results(
+            "Streaming Encryption",
+            bytes,
+            start_time.elapsed(),
+            true,
+            None,
+        );
+    }
+    println!(
+        "Encrypted {} to {} with v2 authenticated stream",
+        cmd.input, cmd.output
+    );
+    Ok(())
 }
 
-fn load_private_key(key_data: &[u8]) -> anyhow::Result<fluxencrypt::keys::PrivateKey> {
-    let parser = KeyParser::new();
+fn decrypt_v2(cmd: &StreamDecryptCommand, key: &RecipientPrivateKey) -> CommandResult {
+    validate_stream_input(&cmd.input)?;
+    let start_time = Instant::now();
+    let bytes =
+        crate::commands::v2::decrypt_file(&V2Cipher::default(), key, &cmd.input, &cmd.output)?;
+    if cmd.verbose {
+        display_operation_results(
+            "Streaming Decryption",
+            bytes,
+            start_time.elapsed(),
+            true,
+            None,
+        );
+    }
+    println!(
+        "Authenticated and decrypted {} to {}",
+        cmd.input, cmd.output
+    );
+    Ok(())
+}
 
-    // Try to detect the format
-    let format = parser
-        .detect_format(key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_private_key(key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
+/// Open a legacy stream and return it with its size, after rejecting v2 input.
+fn open_legacy_stream(input: &str) -> anyhow::Result<(impl Read + use<>, u64)> {
+    let mut input_file = fs::File::open(input)?;
+    let mut magic = [0u8; 4];
+    // A legacy empty ciphertext is valid. Probe one byte first so a partial,
+    // nonempty chunk-length prefix still fails before reaching the decoder.
+    let prefix_len = match input_file.read_exact(&mut magic[..1]) {
+        Ok(()) => {
+            input_file.read_exact(&mut magic[1..])?;
+            magic.len()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+        Err(error) => return Err(error.into()),
+    };
+    crate::commands::v2::reject_v2_bytes(&magic[..prefix_len])?;
+    let file_size = input_file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .map_err(|error| anyhow::anyhow!("Failed to read file metadata: {error}"))?;
+    let prefix = Cursor::new(magic[..prefix_len].to_vec());
+    Ok((prefix.chain(input_file), file_size))
 }
 
 fn display_operation_results(
@@ -324,14 +313,15 @@ fn validate_stream_input(input_path: &str) -> CommandResult {
 
 /// Load public key for stream encryption
 fn load_stream_public_key(key_data: &[u8]) -> Result<fluxencrypt::keys::PublicKey, anyhow::Error> {
-    load_public_key(key_data).map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))
+    parse_public_key_data(key_data).map_err(|e| anyhow::anyhow!("Failed to load public key: {}", e))
 }
 
 /// Load private key for stream decryption
 fn load_stream_private_key(
     key_data: &[u8],
 ) -> Result<fluxencrypt::keys::PrivateKey, anyhow::Error> {
-    load_private_key(key_data).map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))
+    parse_private_key_data(key_data, None)
+        .map_err(|e| anyhow::anyhow!("Failed to load private key: {}", e))
 }
 
 /// Get file size for stream processing
@@ -352,7 +342,7 @@ fn print_verbose_info_if_enabled(cmd: &StreamEncryptCommand, file_size: u64) {
         println!(
             "{} Chunk size: {}",
             "⚙️".yellow(),
-            format_bytes(cmd.chunk_size as u64).cyan()
+            format_bytes(Config::default().stream_chunk_size as u64).cyan()
         );
     }
 }
@@ -428,16 +418,13 @@ fn perform_stream_encryption(
 /// Perform stream decryption operation
 fn perform_stream_decryption(
     cipher: &FileStreamCipher,
+    input_path: &str,
     reader: impl Read,
     output_path: &str,
     private_key: &fluxencrypt::keys::PrivateKey,
     progress_callback: Box<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<u64, anyhow::Error> {
-    let output = Path::new(output_path);
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let output_file = fs::File::create(output)?;
+    let output_file = crate::utils::create_output(output_path, input_path)?;
     cipher
         .stream_cipher()
         .decrypt_stream(private_key, reader, output_file, Some(progress_callback))

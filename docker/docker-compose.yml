@@ -12,7 +12,7 @@
 # Alpine is local-build-only; no published GHCR Alpine tag is assumed.
 services:
   fluxencrypt:
-    image: "${FLUXENCRYPT_IMAGE:-ghcr.io/threatflux/fluxencrypt:0.8.5@sha256:ad807a8e6325bb423103c103c995f237bf59e58ea9b4c699617a989507555053}"
+    image: "${FLUXENCRYPT_IMAGE:-ghcr.io/threatflux/fluxencrypt:0.10.2@sha256:d298d7e4f7f3c1bf2be29d155598b54de0e36b881e19fb22929c9c4863222e52}"
     container_name: fluxencrypt
     user: "${FLUXENCRYPT_UID:-65532}:${FLUXENCRYPT_GID:-65532}"
     volumes:
@@ -20,7 +20,6 @@ services:
     - ./keys:/keys:ro
     environment:
     - RUST_LOG=info
-    - FLUX_CONFIG_PATH=/data/config.toml
     command: ["--help"]
     restart: "no"
 
@@ -37,6 +36,5 @@ services:
     - ./keys:/keys:ro
     environment:
     - RUST_LOG=info
-    - FLUX_CONFIG_PATH=/data/config.toml
     command: ["--version"]
     restart: "no"

@@ -1,6 +1,6 @@
 //! Decrypt command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
 use base64::prelude::*;
 use clap::Args;
 use colored::*;
@@ -21,7 +21,7 @@ pub struct DecryptCommand {
     #[arg(short, long)]
     output: Option<String>,
 
-    /// Private key file path (or use FLUXENCRYPT_PRIVATE_KEY env var if not specified)
+    /// Private key file path (default: FLUXENCRYPT_PRIVATE_KEY env var, then default_private_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -169,8 +169,10 @@ fn write_output(data: &[u8], output: &Option<String>, source_description: &str) 
     Ok(())
 }
 
-pub fn execute(cmd: DecryptCommand) -> CommandResult {
+pub fn execute(mut cmd: DecryptCommand, settings: &Settings) -> CommandResult {
     validate_arguments(&cmd)?;
+    cmd.key = settings.private_key_or_env(cmd.key);
+    settings.check_output(cmd.output.as_ref(), &cmd.key)?;
 
     let key_input = crate::commands::v2::selected_private_key(cmd.key.as_deref())?;
     let private_key = match key_input {
@@ -403,14 +405,7 @@ fn decrypt_large_raw_file(
 ) -> CommandResult {
     let pb = create_progress_bar(file_size);
     let progress_callback = create_progress_callback(pb.clone());
-    let output_path_ref = Path::new(output_path);
-    if let Some(parent) = output_path_ref
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let output_file = fs::File::create(output_path_ref)?;
+    let output_file = crate::utils::create_output(output_path, input_path)?;
     let bytes_processed = cryptum
         .stream_cipher()
         .decrypt_stream(private_key, reader, output_file, Some(progress_callback))

@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The CLI's `--config` option selects the configuration file. It was accepted
+  and ignored.
+- The settings that `config set` stores are now defaults for the other commands;
+  before, nothing read them. Flags win over the key environment variables, which
+  win over the file. `verify` does not read those variables.
+  Check an existing file with `config show`: files written by earlier versions
+  contain `continue_on_error: true`, which now takes effect. New files store
+  `false`, which matches the batch commands.
+- An unreadable configuration file, an unknown setting or an invalid value stops
+  the command. `config show` and `config reset` also stop if the system cannot look
+  up the file; they reported it as missing and succeeded. `config set` no longer
+  replaces a file that it cannot parse with defaults, and limits
+  `default_chunk_size` to the 1 MiB that v2 accepts.
+- The commands that `config show`, `config init` and the error for a missing key or
+  output directory suggest name the file of `--config`, quoted if necessary: for
+  PowerShell on Windows, and for a POSIX shell elsewhere.
+- `BatchProcessor::sequential` stops at the first failed file when
+  `continue_on_error` is false. It went on and reported success. The error names
+  the file; one from the system or another library is returned as it is, and the log
+  names the file. A parallel legacy batch starts no other file after a failure; it
+  returned the error only after it had processed every file.
+- `BatchProcessor` and legacy RSA batches refuse to start when two outputs share a
+  path or an output would replace an input. They overwrote the file and reported
+  success. V2 batches already refused. Hard links count as the same file, and an
+  output whose path uses a link to a missing file or folder is refused, because
+  the batch could create the target. `BatchProcessor::check_outputs`
+  runs the same check on its own.
+- The batch and stream commands and `verify` read legacy RSA keys from
+  `keygen --legacy-rsa --base64`, and `info` recognises them. Only `encrypt` and
+  `decrypt` did. All of them take a key in PEM or DER, or in base64 of either;
+  `decrypt` did not read DER private keys. `info --show-raw` shows a binary public
+  key in base64.
+- Encryption and decryption refuse an output that would replace the configuration
+  file or a key file that the settings, the environment or the command line name.
+  `fluxencrypt::stream::would_replace` makes the comparison. If the system cannot
+  tell which file a key is, an existing output is refused with that reason.
+  `BatchProcessor::output_path` gives the output that a batch writes for an input.
+- `FileStreamCipher` and the commands that use it refuse an output that would
+  replace the input. They emptied the file before they read it.
+- `config set` and `config init` read a file first whose path becomes valid only
+  when they create its folder, such as `new/../config.json`. They replaced it.
+- `BatchConfig::max_parallel` and `--max-parallel` limit legacy RSA batches. They
+  used the whole Rayon thread pool whatever the limit was.
+- A legacy batch in which a file failed no longer ends with "completed
+  successfully".
+- `PrivateKey::crt_coefficient()` returns the CRT coefficient, the inverse of the
+  second prime modulo the first. It returned the first prime.
+- `EnvSecret` also zeroizes the original value that it keeps, not only the
+  decoded bytes. The temporary copies made for a secret that fails to decode, or
+  is not UTF-8, are avoided or wiped.
+
+### Changed
+
+- The batch and stream commands read `FLUXENCRYPT_PUBLIC_KEY` or
+  `FLUXENCRYPT_PRIVATE_KEY` when `--key` is not given, as `encrypt` and `decrypt`
+  do. An empty variable counts as not set if a key is stored.
+- `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
+  can override a stored setting.
+
 ## [0.10.0]
 
 This feature release adds a way to check private key storage requirements

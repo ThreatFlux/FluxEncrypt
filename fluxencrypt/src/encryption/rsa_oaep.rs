@@ -64,8 +64,9 @@ impl RsaOaepCipher {
             )));
         }
 
-        // RustCrypto RSA private operations are affected by RUSTSEC-2023-0071.
-        // Keep its public key/codec API, but perform private operations in AWS-LC.
+        // RustCrypto RSA private operations before 0.10 leak timing
+        // (RUSTSEC-2023-0071). Keep its public key/codec API, but perform
+        // private operations in AWS-LC.
         // SecretDocument zeroizes the temporary PKCS#8 encoding on drop.
         let der = private_key
             .inner()

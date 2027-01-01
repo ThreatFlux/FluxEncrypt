@@ -27,7 +27,7 @@ struct Cli {
     #[arg(short, long, global = true, conflicts_with = "verbose")]
     quiet: bool,
 
-    /// Configuration file path
+    /// Configuration file to use instead of the one in the user's configuration directory
     #[arg(short, long, global = true)]
     config: Option<String>,
 
@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate a new RSA key pair
+    /// Generate a v2 recipient key pair, or a legacy RSA key pair
     Keygen(keygen::KeygenCommand),
 
     /// Encrypt a file or data
@@ -74,8 +74,17 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
 
+    // The config command opens the file itself, because it can repair one that
+    // the other commands reject.
+    let settings = match cli.command {
+        Commands::Config(_) => Ok(config::Settings::default()),
+        _ => config::Settings::load(cli.config.as_deref(), cli.quiet),
+    };
+    let settings = settings.map(|settings| settings.quieted(cli.quiet));
+    let verbose = cli.verbose || settings.as_ref().is_ok_and(|settings| settings.verbose());
+
     // Initialize logging based on verbosity
-    init_logging(cli.verbose, cli.quiet);
+    init_logging(verbose, cli.quiet);
 
     // Print banner unless in quiet mode
     if !cli.quiet {
@@ -83,19 +92,8 @@ fn main() {
     }
 
     // Execute the command
-    let result = match cli.command {
-        Commands::Keygen(cmd) => keygen::execute(cmd),
-        Commands::Encrypt(cmd) => encrypt::execute(cmd),
-        Commands::Decrypt(cmd) => decrypt::execute(cmd),
-        Commands::BatchEncrypt(cmd) => batch::execute_encrypt(cmd),
-        Commands::BatchDecrypt(cmd) => batch::execute_decrypt(cmd),
-        Commands::StreamEncrypt(cmd) => stream::execute_encrypt(cmd),
-        Commands::StreamDecrypt(cmd) => stream::execute_decrypt(cmd),
-        Commands::Config(cmd) => config::execute(cmd),
-        Commands::Info(cmd) => info::execute(cmd),
-        Commands::Verify(cmd) => verify::execute(cmd),
-        Commands::Benchmark(cmd) => benchmark::execute(cmd),
-    };
+    let config_path = cli.config.as_deref();
+    let result = settings.and_then(|settings| run(cli.command, &settings, config_path));
 
     // Handle the result
     if let Err(e) = result {
@@ -103,6 +101,23 @@ fn main() {
             eprintln!("{} {}", "Error:".red().bold(), e);
         }
         process::exit(1);
+    }
+}
+
+/// Execute the selected command
+fn run(command: Commands, settings: &config::Settings, config_path: Option<&str>) -> CommandResult {
+    match command {
+        Commands::Keygen(cmd) => keygen::execute(cmd),
+        Commands::Encrypt(cmd) => encrypt::execute(cmd, settings),
+        Commands::Decrypt(cmd) => decrypt::execute(cmd, settings),
+        Commands::BatchEncrypt(cmd) => batch::execute_encrypt(cmd, settings),
+        Commands::BatchDecrypt(cmd) => batch::execute_decrypt(cmd, settings),
+        Commands::StreamEncrypt(cmd) => stream::execute_encrypt(cmd, settings),
+        Commands::StreamDecrypt(cmd) => stream::execute_decrypt(cmd, settings),
+        Commands::Config(cmd) => config::execute(cmd, config_path),
+        Commands::Info(cmd) => info::execute(cmd, settings),
+        Commands::Verify(cmd) => verify::execute(cmd, settings),
+        Commands::Benchmark(cmd) => benchmark::execute(cmd, settings),
     }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard the documented RustSec exception: no RustCrypto private operations.
+"""Keep private RSA operations in AWS-LC: reject RustCrypto private operations.
 
 This catches the former inner().decrypt path and private-operation imports;
 it is a regression guard, not a whole-program constant-time proof.

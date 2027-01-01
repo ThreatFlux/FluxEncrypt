@@ -1,10 +1,11 @@
 //! Verify command implementation.
 
-use crate::commands::CommandResult;
+use crate::commands::{CommandResult, config::Settings};
+use crate::utils::parse_private_key_data;
 use base64::Engine as _;
 use clap::Args;
 use colored::*;
-use fluxencrypt::{cryptum, keys::parsing::KeyParser};
+use fluxencrypt::cryptum;
 use std::fs;
 use std::io::{BufReader, Cursor, Read};
 use std::time::Instant;
@@ -15,7 +16,7 @@ pub struct VerifyCommand {
     #[arg(short, long)]
     file: String,
 
-    /// Private key file path (required for decryption verification)
+    /// Private key file path, required for decryption verification (default: default_private_key setting)
     #[arg(short, long)]
     key: Option<String>,
 
@@ -28,7 +29,11 @@ pub struct VerifyCommand {
     verbose: bool,
 }
 
-pub fn execute(cmd: VerifyCommand) -> CommandResult {
+pub fn execute(mut cmd: VerifyCommand, settings: &Settings) -> CommandResult {
+    cmd.verbose |= settings.verbose();
+    if cmd.key.is_none() && !cmd.structure_only {
+        cmd.key = settings.private_key();
+    }
     let mut file = BufReader::new(fs::File::open(&cmd.file)?);
     let prefix = read_dispatch_prefix(&mut file)?;
     let is_raw_v2 = prefix.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC);
@@ -38,35 +43,7 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
         return verify_v2(cmd, Cursor::new(prefix).chain(file));
     }
     if is_encoded_v2 {
-        if cmd.structure_only {
-            // The prefix scanner has already counted these leading UTF-8
-            // whitespace bytes against the encoded input limit. Decode only
-            // enough for the bounded header, like the raw v2 path, so a FIFO
-            // writer need not close after sending a complete header.
-            let text = std::str::from_utf8(&prefix)?;
-            let trimmed = text.trim_start().as_bytes();
-            let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
-            let metadata = file.get_ref().metadata()?;
-            if metadata.is_file() && metadata.len() > encoded_limit as u64 {
-                anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
-            }
-            let consumed_whitespace = prefix.len() - trimmed.len();
-            let encoded = Cursor::new(trimmed)
-                .chain(file)
-                .take((encoded_limit - consumed_whitespace) as u64);
-            let decoded = base64::read::DecoderReader::new(
-                encoded,
-                &base64::engine::general_purpose::STANDARD,
-            );
-            return verify_v2(cmd, decoded);
-        }
-        let reader = Cursor::new(prefix).chain(file);
-        let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
-        if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
-            anyhow::bail!("Invalid v2 envelope magic");
-        }
-        return verify_v2(cmd, decoded.as_slice());
+        return verify_encoded_v2(cmd, prefix, file);
     }
     println!("{} Starting file verification...", "🔍".blue().bold());
 
@@ -89,6 +66,41 @@ pub fn execute(cmd: VerifyCommand) -> CommandResult {
         "🎉".green().bold()
     );
     Ok(())
+}
+
+/// Verify a base64 envelope of which `prefix` was already read from `file`
+fn verify_encoded_v2(
+    cmd: VerifyCommand,
+    prefix: Vec<u8>,
+    file: BufReader<fs::File>,
+) -> CommandResult {
+    if cmd.structure_only {
+        // The prefix scanner has already counted these leading UTF-8
+        // whitespace bytes against the encoded input limit. Decode only
+        // enough for the bounded header, like the raw v2 path, so a FIFO
+        // writer need not close after sending a complete header.
+        let text = std::str::from_utf8(&prefix)?;
+        let trimmed = text.trim_start().as_bytes();
+        let encoded_limit = fluxencrypt::v2::MAX_BLOB_CIPHERTEXT_BYTES.div_ceil(3) * 4;
+        let metadata = file.get_ref().metadata()?;
+        if metadata.is_file() && metadata.len() > encoded_limit as u64 {
+            anyhow::bail!("V2 base64 input exceeds {encoded_limit} bytes");
+        }
+        let consumed_whitespace = prefix.len() - trimmed.len();
+        let encoded = Cursor::new(trimmed)
+            .chain(file)
+            .take((encoded_limit - consumed_whitespace) as u64);
+        let decoded =
+            base64::read::DecoderReader::new(encoded, &base64::engine::general_purpose::STANDARD);
+        return verify_v2(cmd, decoded);
+    }
+    let reader = Cursor::new(prefix).chain(file);
+    let encoded = crate::commands::decrypt::read_v2_encoded_input(reader)?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim())?;
+    if !decoded.starts_with(fluxencrypt::v2::ENVELOPE_MAGIC) {
+        anyhow::bail!("Invalid v2 envelope magic");
+    }
+    verify_v2(cmd, decoded.as_slice())
 }
 
 fn read_dispatch_prefix(file: &mut impl Read) -> anyhow::Result<Vec<u8>> {
@@ -276,16 +288,7 @@ fn load_private_key(key_path: &str) -> anyhow::Result<fluxencrypt::keys::Private
     let key_data = fs::read(key_path)
         .map_err(|e| anyhow::anyhow!("Failed to read key file '{}': {}", key_path, e))?;
 
-    let parser = KeyParser::new();
-
-    // Try to detect the format
-    let format = parser
-        .detect_format(&key_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
-
-    parser
-        .parse_private_key(&key_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
+    parse_private_key_data(&key_data, None)
 }
 
 fn display_verification_results(

@@ -2,11 +2,13 @@
 
 use crate::commands::CommandResult;
 use dialoguer::Confirm;
-use fluxencrypt::keys::parsing::KeyParser;
+use fluxencrypt::keys::parsing::{KeyFormat, KeyParser, parse_encrypted_private_key_from_str};
 use fluxencrypt::keys::{PrivateKey, PublicKey};
+use fluxencrypt::stream::would_replace;
 use std::env;
 use std::fs;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// Confirm overwriting an existing file
 pub fn confirm_overwrite(path: &Path) -> anyhow::Result<bool> {
@@ -18,6 +20,19 @@ pub fn confirm_overwrite(path: &Path) -> anyhow::Result<bool> {
         .default(false)
         .interact()?;
     Ok(result)
+}
+
+/// Create the output of a stream, and its folder, unless it would replace the input.
+pub fn create_output(output: &str, input: &str) -> anyhow::Result<fs::File> {
+    let path = Path::new(output);
+    if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    // Compare them now that every folder exists
+    if would_replace(path, Path::new(input))? {
+        anyhow::bail!("Output path would replace the input: {output}");
+    }
+    Ok(fs::File::create(path)?)
 }
 
 /// Create output directory if it doesn't exist
@@ -40,9 +55,13 @@ pub fn load_public_key(key_path: Option<&str>) -> anyhow::Result<PublicKey> {
     parse_public_key_data(&key_data)
 }
 
+/// Parse a legacy public key in PEM or DER, or in base64 of either
 pub fn parse_public_key_data(key_data: &[u8]) -> anyhow::Result<PublicKey> {
-    let decoded_data = decode_key_data_if_needed(key_data)?;
-    parse_public_key(&decoded_data)
+    let key_data = decode_key_data(key_data);
+    let (parser, format) = detect_key_format(&key_data)?;
+    parser
+        .parse_public_key(&key_data, format)
+        .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
 }
 
 fn load_key_data(key_path: Option<&str>, env_var: &str, key_type: &str) -> anyhow::Result<Vec<u8>> {
@@ -81,29 +100,21 @@ fn read_key_from_env_file(env_key: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("Failed to read key file from env var '{}': {}", env_key, e))
 }
 
-fn decode_key_data_if_needed(key_data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if key_data.starts_with(b"-----BEGIN") {
-        return Ok(key_data.to_vec());
-    }
-
-    // Try to decode as base64
+/// The contents of a key file without the base64 that `keygen --base64` adds
+pub fn decode_key_data(key_data: &[u8]) -> Zeroizing<Vec<u8>> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    match STANDARD.decode(key_data) {
-        Ok(decoded) => Ok(decoded),
-        Err(_) => Ok(key_data.to_vec()), // Not base64, use as-is
-    }
+
+    // PEM text is not valid base64 as a whole
+    let decoded = STANDARD.decode(key_data.trim_ascii());
+    Zeroizing::new(decoded.unwrap_or_else(|_| key_data.to_vec()))
 }
 
-fn parse_public_key(decoded_data: &[u8]) -> anyhow::Result<PublicKey> {
+fn detect_key_format(key_data: &[u8]) -> anyhow::Result<(KeyParser, KeyFormat)> {
     let parser = KeyParser::new();
-
     let format = parser
-        .detect_format(decoded_data)
-        .ok_or_else(|| anyhow::anyhow!("Could not detect public key format"))?;
-
-    parser
-        .parse_public_key(decoded_data, format)
-        .map_err(|e| anyhow::anyhow!("Failed to parse public key: {}", e))
+        .detect_format(key_data)
+        .ok_or_else(|| anyhow::anyhow!("Could not detect key format"))?;
+    Ok((parser, format))
 }
 
 /// Load a private key from file path or environment variable
@@ -122,47 +133,25 @@ pub fn load_private_key(
     parse_private_key_data(&key_data, password)
 }
 
+/// Parse a legacy private key in PEM or DER, or in base64 of either
 pub fn parse_private_key_data(
     key_data: &[u8],
     password: Option<&str>,
 ) -> anyhow::Result<PrivateKey> {
-    let decoded_data = decode_key_data_if_needed(key_data)?;
-    let key_str = convert_key_data_to_string(&decoded_data)?;
-    validate_encryption_password(&key_str, password)?;
-    parse_private_key(&key_str, password)
-}
-
-fn convert_key_data_to_string(decoded_data: &[u8]) -> anyhow::Result<String> {
-    String::from_utf8(decoded_data.to_vec())
-        .map_err(|e| anyhow::anyhow!("Private key data is not valid UTF-8: {}", e))
-}
-
-fn validate_encryption_password(key_str: &str, password: Option<&str>) -> anyhow::Result<()> {
-    if is_encrypted_key(key_str) && password.is_none() {
+    let key_data = decode_key_data(key_data);
+    if let Some(password) = password {
+        let pem = std::str::from_utf8(&key_data)
+            .map_err(|e| anyhow::anyhow!("Private key data is not valid UTF-8: {}", e))?;
+        return parse_encrypted_private_key_from_str(pem, password)
+            .map_err(|e| anyhow::anyhow!("Failed to parse encrypted private key: {}", e));
+    }
+    if std::str::from_utf8(&key_data).is_ok_and(|pem| pem.contains("ENCRYPTED")) {
         return Err(anyhow::anyhow!(
             "Private key is encrypted but no password provided"
         ));
     }
-    Ok(())
-}
-
-fn is_encrypted_key(key_str: &str) -> bool {
-    key_str.contains("ENCRYPTED")
-}
-
-fn parse_private_key(key_str: &str, password: Option<&str>) -> anyhow::Result<PrivateKey> {
-    match password {
-        Some(pwd) => parse_encrypted_private_key(key_str, pwd),
-        None => parse_unencrypted_private_key(key_str),
-    }
-}
-
-fn parse_encrypted_private_key(key_str: &str, password: &str) -> anyhow::Result<PrivateKey> {
-    fluxencrypt::keys::parsing::parse_encrypted_private_key_from_str(key_str, password)
-        .map_err(|e| anyhow::anyhow!("Failed to parse encrypted private key: {}", e))
-}
-
-fn parse_unencrypted_private_key(key_str: &str) -> anyhow::Result<PrivateKey> {
-    fluxencrypt::keys::parsing::parse_private_key_from_str(key_str)
+    let (parser, format) = detect_key_format(&key_data)?;
+    parser
+        .parse_private_key(&key_data, format)
         .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))
 }

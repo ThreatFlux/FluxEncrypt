@@ -12,17 +12,18 @@ pub enum CipherSuite {
     Aes256Gcm,
 }
 
-/// Key derivation algorithms and parameters
+/// Key derivation algorithms and parameters. No operation derives keys from
+/// these yet; see [`Config::key_derivation`].
 #[derive(Debug, Clone)]
 pub enum KeyDerivation {
-    /// PBKDF2 with SHA-256
+    /// PBKDF2 parameters
     Pbkdf2 {
         /// Number of iterations (recommended: 100,000+)
         iterations: u32,
         /// Salt length in bytes (recommended: 32)
         salt_len: usize,
     },
-    /// Argon2id (future implementation)
+    /// Argon2 parameters
     #[allow(dead_code)]
     Argon2 {
         /// Memory cost in KB
@@ -82,23 +83,25 @@ pub enum Compression {
 /// Configuration for FluxEncrypt operations
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Cipher suite for symmetric encryption
+    /// Cipher suite for legacy RSA envelopes. V2 always uses AES-256-GCM.
     pub cipher_suite: CipherSuite,
-    /// Key derivation algorithm and parameters
+    /// Key derivation parameters. Not used by any operation. [`Config::validate`]
+    /// checks PBKDF2 parameters only; Argon2 parameters are not validated.
     pub key_derivation: KeyDerivation,
-    /// RSA key size for asymmetric operations
+    /// RSA key size. Not used by any operation; pass the size to
+    /// [`crate::keys::KeyPair::generate`].
     pub rsa_key_size: RsaKeySize,
-    /// Compression algorithm
+    /// Compression algorithm. Not implemented; data is never compressed.
     pub compression: Compression,
     /// Memory setting in MiB; see [`crate::v2::V2Cipher`] for the scoped v2
     /// requested record-buffer capacity contract. This does not bound allocator
     /// overhead or total-process RSS.
     pub memory_limit_mb: usize,
-    /// Enable hardware acceleration if available
+    /// Has no effect; the crypto providers detect hardware support themselves.
     pub hardware_acceleration: bool,
     /// Maximum chunk size for streaming operations
     pub stream_chunk_size: usize,
-    /// Enable secure memory wiping
+    /// Has no effect; it does not turn zeroization of key material on or off.
     pub secure_memory: bool,
 }
 
@@ -197,19 +200,19 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the key derivation algorithm
+    /// Set the key derivation parameters (see [`Config::key_derivation`])
     pub fn key_derivation(mut self, key_derivation: KeyDerivation) -> Self {
         self.config.key_derivation = key_derivation;
         self
     }
 
-    /// Set the RSA key size
+    /// Set the RSA key size (see [`Config::rsa_key_size`])
     pub fn rsa_key_size(mut self, rsa_key_size: RsaKeySize) -> Self {
         self.config.rsa_key_size = rsa_key_size;
         self
     }
 
-    /// Set the compression algorithm
+    /// Set the compression algorithm (see [`Config::compression`])
     pub fn compression(mut self, compression: Compression) -> Self {
         self.config.compression = compression;
         self
@@ -223,7 +226,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enable or disable hardware acceleration
+    /// Set the hardware acceleration flag (see [`Config::hardware_acceleration`])
     pub fn hardware_acceleration(mut self, hardware_acceleration: bool) -> Self {
         self.config.hardware_acceleration = hardware_acceleration;
         self
@@ -235,7 +238,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enable or disable secure memory wiping
+    /// Set the secure memory flag (see [`Config::secure_memory`])
     pub fn secure_memory(mut self, secure_memory: bool) -> Self {
         self.config.secure_memory = secure_memory;
         self

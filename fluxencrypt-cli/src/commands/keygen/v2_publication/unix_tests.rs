@@ -5,6 +5,7 @@ fn run_lock_test_in_child(test_name: &str, marker: &str, directory: &Path) {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    // Re-executes this test binary with a fixed test name, not external input.
     let test_binary = std::fs::canonicalize(std::env::args_os().next().unwrap()).unwrap();
     let mut child = Command::new(test_binary)
         .arg("--exact")

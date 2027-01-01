@@ -4,7 +4,7 @@ use crate::error::{FluxError, Result};
 use crate::keys::PublicKey;
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// An RSA private key that is automatically zeroized when dropped
 #[derive(Clone, ZeroizeOnDrop)]
@@ -40,8 +40,8 @@ impl PrivateKey {
 
     /// Get a reference to the inner RSA private key.
     ///
-    /// This compatibility accessor exposes RustCrypto's representation, whose
-    /// private decrypt/sign operations remain affected by RUSTSEC-2023-0071.
+    /// This compatibility accessor exposes RustCrypto's representation. Private
+    /// decrypt/sign operations called on it do not go through AWS-LC.
     /// Use `RsaOaepCipher::decrypt` for FluxEncrypt's AWS-LC-backed decryption.
     pub fn inner(&self) -> &RsaPrivateKey {
         &self.inner
@@ -123,15 +123,17 @@ impl PrivateKey {
             .to_vec()
     }
 
-    /// Get the CRT coefficient as bytes
+    /// Get the CRT coefficient as bytes: the inverse of the second prime modulo
+    /// the first prime (`qInv` in PKCS#1).
+    ///
+    /// The result is empty only if the primes have no such inverse, which cannot
+    /// happen for a valid RSA key.
     pub fn crt_coefficient(&self) -> Vec<u8> {
-        let primes = self.inner.primes();
-        if primes.len() >= 2 {
-            let p = &primes[0];
-            p.to_be_bytes_trimmed_vartime().to_vec()
-        } else {
-            vec![0u8; 32]
-        }
+        self.inner
+            .crt_coefficient()
+            .map(Zeroizing::new)
+            .map(|coefficient| coefficient.to_be_bytes_trimmed_vartime().to_vec())
+            .unwrap_or_default()
     }
 }
 
@@ -151,6 +153,32 @@ mod tests {
         assert!(!private_key.prime1().is_empty());
         assert!(!private_key.prime2().is_empty());
         assert!(!private_key.crt_coefficient().is_empty());
+    }
+
+    #[test]
+    fn test_crt_coefficient_inverts_second_prime() {
+        use rsa::BoxedUint;
+        use rsa::pkcs1::RsaPrivateKeyRef;
+        use rsa::traits::PrivateKeyParts;
+
+        for key_size in [2048u32, 3072] {
+            let keypair = KeyPair::generate(key_size as usize).unwrap();
+            let private_key = keypair.private_key();
+            let coefficient = private_key.crt_coefficient();
+            assert!(coefficient != private_key.prime1() && coefficient != private_key.prime2());
+
+            // RFC 8017, section 3.2: q * qInv = 1 (mod p), with qInv < p.
+            let primes = private_key.inner().primes();
+            let (p, q) = (primes[0].as_nz_ref(), primes[1].as_ref());
+            let q_inv = BoxedUint::from_be_slice(&coefficient, key_size / 2).unwrap();
+            assert!(q_inv < *p.as_ref());
+            assert!(q.mul_mod(&q_inv, p) == BoxedUint::one());
+
+            // The PKCS#1 export carries the same value.
+            let der = private_key.to_der().unwrap();
+            let encoded = RsaPrivateKeyRef::try_from(der.as_slice()).unwrap();
+            assert!(encoded.coefficient.as_bytes() == coefficient);
+        }
     }
 
     #[test]

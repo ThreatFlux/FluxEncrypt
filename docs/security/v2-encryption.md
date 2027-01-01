@@ -29,7 +29,7 @@ suite ID or envelope version and separate migration review.
 
 The pinned `hpke` provider supplies all suites except ML-KEM-512. That suite
 uses the same HPKE key schedule through a KEM adapter backed by RustCrypto
-`ml-kem` 0.3.7. Its key derivation uses the draft's SHAKE256
+`ml-kem`. Its key derivation uses the draft's SHAKE256
 `LabeledDerive(ikm, "DeriveKeyPair", "", 64)` with KEM ID `0x0040`; the 64-byte
 private-key seed, 800-byte public key, and 768-byte encapsulation are the draft
 wire sizes. Published receiver vectors and end-to-end tests qualify the
