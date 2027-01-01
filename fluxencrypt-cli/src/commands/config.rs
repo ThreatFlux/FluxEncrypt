@@ -347,19 +347,19 @@ fn resolve_path(directory: &Path, value: &str) -> anyhow::Result<String> {
 pub fn execute(cmd: ConfigCommand, explicit: Option<&str>) -> CommandResult {
     let config_path = get_config_path(explicit);
     match cmd.action {
-        ConfigAction::Show => show_config(&config_path),
+        ConfigAction::Show => show_config(&config_path, explicit),
         ConfigAction::Set { key, value } => set_config(&config_path, &key, &value),
         ConfigAction::Get { key } => get_config(&config_path, &key),
         ConfigAction::Reset => reset_config(&config_path, explicit.is_some()),
-        ConfigAction::Init => init_config(&config_path),
+        ConfigAction::Init => init_config(&config_path, explicit),
     }
 }
 
-fn show_config(config_path: &Path) -> CommandResult {
+fn show_config(config_path: &Path, explicit: Option<&str>) -> CommandResult {
     println!("{} FluxEncrypt Configuration:", "⚙️".blue().bold());
 
     let Some(config) = read_config(config_path)? else {
-        display_no_config_message(config_path);
+        display_no_config_message(config_path, explicit);
         return Ok(());
     };
     display_config_file_path(config_path);
@@ -368,15 +368,40 @@ fn show_config(config_path: &Path) -> CommandResult {
     Ok(())
 }
 
-fn display_no_config_message(config_path: &Path) {
+/// The command that runs `action` on the same file as this one, to copy into a shell.
+fn config_command(explicit: Option<&str>, action: &str) -> String {
+    match explicit {
+        Some(path) => format!(
+            "fluxencrypt-cli --config={} config {action}",
+            shell_quoted(path)
+        ),
+        None => format!("fluxencrypt-cli config {action}"),
+    }
+}
+
+/// Quote a path if a shell could split or change it.
+fn shell_quoted(path: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "/._-+:".contains(c);
+    if !path.is_empty() && path.chars().all(is_plain) {
+        path.to_string()
+    } else if cfg!(windows) {
+        // A Windows path cannot contain this quote
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+fn display_no_config_message(config_path: &Path, explicit: Option<&str>) {
     println!(
         "{} No configuration file found at {}",
         "⚠".yellow(),
         config_path.display().to_string().dimmed()
     );
     println!(
-        "{} Run 'fluxencrypt-cli config init' to create one",
-        "💡".cyan()
+        "{} Run `{}` to create one",
+        "💡".cyan(),
+        config_command(explicit, "init")
     );
 }
 
@@ -635,7 +660,7 @@ fn reset_config(config_path: &Path, explicit: bool) -> CommandResult {
     Ok(())
 }
 
-fn init_config(config_path: &Path) -> CommandResult {
+fn init_config(config_path: &Path, explicit: Option<&str>) -> CommandResult {
     create_config_directory(config_path)?;
 
     if config_exists(config_path)? {
@@ -656,8 +681,9 @@ fn init_config(config_path: &Path) -> CommandResult {
         config_path.display().to_string().cyan()
     );
     println!(
-        "{} Run 'fluxencrypt-cli config show' to view settings",
-        "💡".cyan()
+        "{} Run `{}` to view settings",
+        "💡".cyan(),
+        config_command(explicit, "show")
     );
 
     Ok(())
