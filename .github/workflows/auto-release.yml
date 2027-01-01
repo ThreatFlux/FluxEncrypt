@@ -3,14 +3,18 @@ name: Auto Release
 concurrency:
   # Keep fork branches out of this repository's main release queue. Dry runs
   # and Docker continuity scans have separate queues. Never cancel critical
-  # publication work; exact-current-main gates skip superseded source.
+  # publication work. From a commit that main has moved past, the reusable
+  # workflow only tags a merged version proposal.
   group: auto-release-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || github.ref_name || 'main' }}${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '-dry-run' || '' }}${{ github.event.workflow_run.name == 'Docker' && '-image-scan' || '' }}
   cancel-in-progress: false
   queue: max
 
 # Releases wait for CI and Security Audit; the legacy image scan waits for
-# Docker acceptance. Both paths accept only successful main pushes from this
-# repository. Neither executes code or scripts from the triggering run.
+# Docker acceptance. Both paths accept only main pushes from this repository.
+# The scan needs a successful Docker run. The reusable workflow releases only
+# after CI and Security Audit succeeded, and reports a failed one while a
+# merged version waits for its tag. Neither path executes code or scripts
+# from the triggering run.
 on:  # zizmor: ignore[dangerous-triggers]
   workflow_run:
     workflows: [CI, Security Audit, Docker]
@@ -40,12 +44,12 @@ permissions:
 jobs:
   release_source:
     name: Verify release proposal source
-    # Pull-request and fork runs also complete CI; only a successful push to
-    # this repository's main may start a release.
+    # Pull-request and fork runs also complete CI; only a push to this
+    # repository's main may start a release. The reusable workflow checks the
+    # conclusion, so that a failed check on a merged version is reported.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       ((github.event.workflow_run.name == 'CI' || github.event.workflow_run.name == 'Security Audit') &&
-      github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
@@ -64,16 +68,6 @@ jobs:
       run: |
         set -euo pipefail
         [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]
-        current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-        if [[ "${SOURCE_SHA}" != "${current}" ]]; then
-          if [[ "${GITHUB_EVENT_NAME}" == workflow_run ]]; then
-            echo "::notice::Main moved to ${current}; skipping ${SOURCE_SHA}"
-            exit 0
-          fi
-          echo "::error::Release dispatch must target current main (${current})"
-          exit 1
-        fi
-
         version="$(gh api -H 'Accept: application/vnd.github.raw+json' \
           "repos/${GITHUB_REPOSITORY}/contents/Cargo.toml?ref=${SOURCE_SHA}" | \
           python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
@@ -96,6 +90,11 @@ jobs:
                 ((.head.ref == "automation/release" and
                   (.user.login == "threatflux-automation[bot]" or .user.login == "github-actions[bot]")) or
                  (.head.ref == $recovery and .user.type == "User")))' <<< "${proposals}" >/dev/null || {
+            current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+            if [[ "${GITHUB_EVENT_NAME}" == workflow_run && "${SOURCE_SHA}" != "${current}" ]]; then
+              echo "::notice::Main moved to ${current}; ${SOURCE_SHA} is not a release proposal to tag"
+              exit 0
+            fi
             echo "::error::Untagged v${version} requires a reviewed release proposal for this exact main commit. See CONTRIBUTING.md for recovery."
             exit 1
           }
@@ -111,7 +110,7 @@ jobs:
       actions: write  # Dispatches release workflows on the GITHUB_TOKEN path.
       contents: write  # Release commit, tag and GitHub Release.
       pull-requests: write  # Opens or refreshes the reviewed release pull request.
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@d4d335dabff8c5ca0462792affc779eae4650f36  # v0.9.0
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@68e807e963b9ad8d5b026173f4960621b01c15d2  # v0.9.1
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # Repositories that use this crate only see a changed requirement once it is published.
