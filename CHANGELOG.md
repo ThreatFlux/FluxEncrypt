@@ -18,8 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contain `continue_on_error: true`, which now takes effect. New files store
   `false`, which matches the batch commands.
 - An unreadable configuration file, an unknown setting or an invalid value stops
-  the command. `config set` no longer replaces a file that it cannot parse with
-  defaults, and limits `default_chunk_size` to the 1 MiB that v2 accepts.
+  the command. `config show` and `config reset` also stop if the system cannot look
+  up the file; they reported it as missing and succeeded. `config set` no longer
+  replaces a file that it cannot parse with defaults, and limits
+  `default_chunk_size` to the 1 MiB that v2 accepts.
 - `BatchProcessor::sequential` stops at the first failed file when
   `continue_on_error` is false. It went on and reported success. The error names
   the file; one from the system or another library is returned as it is, and the log

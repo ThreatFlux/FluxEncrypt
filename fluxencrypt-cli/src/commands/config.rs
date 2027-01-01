@@ -358,12 +358,10 @@ pub fn execute(cmd: ConfigCommand, explicit: Option<&str>) -> CommandResult {
 fn show_config(config_path: &Path) -> CommandResult {
     println!("{} FluxEncrypt Configuration:", "⚙️".blue().bold());
 
-    if !config_path.exists() {
+    let Some(config) = read_config(config_path)? else {
         display_no_config_message(config_path);
         return Ok(());
-    }
-
-    let config = load_config(config_path)?;
+    };
     display_config_file_path(config_path);
     display_all_config_sections(&config);
 
@@ -622,7 +620,7 @@ fn print_config_not_set_message(key: &str) {
 }
 
 fn reset_config(config_path: &Path, explicit: bool) -> CommandResult {
-    if config_path.exists() {
+    if config_exists(config_path)? {
         if explicit {
             // Do not delete some other file named by mistake.
             load_config(config_path)?;
@@ -640,7 +638,7 @@ fn reset_config(config_path: &Path, explicit: bool) -> CommandResult {
 fn init_config(config_path: &Path) -> CommandResult {
     create_config_directory(config_path)?;
 
-    if config_path.exists() {
+    if config_exists(config_path)? {
         println!(
             "{} Configuration file already exists at {}",
             "⚠".yellow(),
@@ -667,6 +665,14 @@ fn init_config(config_path: &Path) -> CommandResult {
 
 fn load_config(config_path: &Path) -> anyhow::Result<FluxEncryptConfig> {
     Ok(read_config(config_path)?.unwrap_or_default())
+}
+
+/// Whether the config file exists. It is an error if the system cannot tell.
+fn config_exists(config_path: &Path) -> anyhow::Result<bool> {
+    let name = config_path.display();
+    config_path
+        .try_exists()
+        .map_err(|e| anyhow::anyhow!("Failed to look up config file {name}: {e}"))
 }
 
 /// Read a config file, or `None` if it does not exist.

@@ -96,6 +96,39 @@ fn config_reset_leaves_other_files_alone() {
 }
 
 #[test]
+fn config_show_and_reset_accept_a_missing_file() {
+    let sandbox = Sandbox::new();
+    for (action, message) in [
+        ("show", "No configuration file found at missing.json"),
+        ("reset", "No configuration file to reset"),
+    ] {
+        sandbox
+            .cli()
+            .args(["--config", "missing.json", "config", action])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(message));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_reports_a_file_that_the_system_cannot_look_up() {
+    let sandbox = Sandbox::new();
+    std::os::unix::fs::symlink("loop.json", sandbox.path("loop.json")).unwrap();
+    for action in ["show", "reset", "init"] {
+        sandbox
+            .cli()
+            .args(["--config", "loop.json", "config", action])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("No configuration file").not())
+            .stderr(predicate::str::contains("config file loop.json: "));
+        assert!(sandbox.path("loop.json").is_symlink());
+    }
+}
+
+#[test]
 fn stored_keys_are_defaults_below_flags_and_environment() {
     let sandbox = Sandbox::new();
     for name in ["stored", "flag", "variable"] {
