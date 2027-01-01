@@ -160,6 +160,51 @@ fn config_hints_name_the_file_of_the_config_flag() {
     assert!(!sandbox.path("home/fluxencrypt").exists());
 }
 
+#[test]
+fn config_hints_for_a_missing_value_name_the_file_of_the_config_flag() {
+    let sandbox = Sandbox::new();
+    sandbox.keygen("key");
+    fs::create_dir(sandbox.path("in")).unwrap();
+    fs::write(sandbox.path("in/message"), b"message").unwrap();
+    fs::write(sandbox.path("my project.json"), "{}").unwrap();
+    for (command, missing, value) in [
+        (
+            "batch-encrypt --input-dir in --output-dir sealed",
+            "public_key",
+            "key.pub",
+        ),
+        ("batch-encrypt --input-dir in", "output_dir", "out"),
+        (
+            "batch-decrypt --input-dir out --output-dir opened",
+            "private_key",
+            "key.fek",
+        ),
+    ] {
+        let run = || {
+            let mut cli = sandbox.cli();
+            cli.args(["--config", "my project.json"])
+                .args(command.split(' '));
+            cli.assert()
+        };
+        let output = run().failure();
+        let text = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+        let hint = text.split_once("default with `").expect(&text).1;
+        let (hint, rest) = hint.split_once('`').unwrap();
+        let expected = format!("'my project.json' config set default_{missing} <PATH>");
+        assert!(
+            hint.ends_with(&expected) && rest.trim().is_empty(),
+            "{text}"
+        );
+
+        let line = hint.replace("<PATH>", value);
+        sandbox.shell(&line).assert().success();
+        assert!(sandbox.read("my project.json").contains(value));
+        run().success();
+    }
+    assert_eq!(sandbox.read("opened/message"), "message");
+    assert!(!sandbox.path("home/fluxencrypt").exists());
+}
+
 /// Windows takes the default location from the system.
 #[cfg(not(windows))]
 #[test]

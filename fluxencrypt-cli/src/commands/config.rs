@@ -103,6 +103,9 @@ pub struct Settings {
     config: FluxEncryptConfig,
     /// The file that the settings were read from
     file: Option<PathBuf>,
+    /// The file that `--config` names, or has to name so that `config set` and the other
+    /// commands use the same one
+    selected: Option<String>,
 }
 
 impl Default for Settings {
@@ -110,6 +113,7 @@ impl Default for Settings {
         Self {
             config: FluxEncryptConfig::EMPTY,
             file: None,
+            selected: None,
         }
     }
 }
@@ -147,7 +151,10 @@ impl Settings {
             // The fallback file lies in the working directory, where someone
             // else may have placed it. It must not choose a recipient key.
             warn_ignored(&path, quiet);
-            return Ok(Self::default());
+            return Ok(Self {
+                selected: path.to_str().map(str::to_string),
+                ..Self::default()
+            });
         }
         let mut config = match read_config(&path)? {
             Some(config) => config,
@@ -166,6 +173,7 @@ impl Settings {
         Ok(Self {
             config,
             file: Some(path),
+            selected: explicit.map(str::to_string),
         })
     }
 
@@ -183,14 +191,14 @@ impl Settings {
     pub fn required_public_key(&self, flag: Option<String>) -> anyhow::Result<PublicKeyInput> {
         let path = self.public_key_or_env(flag);
         let key = v2::selected_public_key(path.as_deref())?;
-        required(key, "--key or set FLUXENCRYPT_PUBLIC_KEY", "public_key")
+        self.required(key, "--key or set FLUXENCRYPT_PUBLIC_KEY", "public_key")
     }
 
     /// Load the private key that the flag, the environment or the file selects.
     pub fn required_private_key(&self, flag: Option<String>) -> anyhow::Result<PrivateKeyInput> {
         let path = self.private_key_or_env(flag);
         let key = v2::selected_private_key(path.as_deref())?;
-        required(key, "--key or set FLUXENCRYPT_PRIVATE_KEY", "private_key")
+        self.required(key, "--key or set FLUXENCRYPT_PRIVATE_KEY", "private_key")
     }
 
     /// The files that no output may replace: the configuration file, the keys that it
@@ -231,7 +239,24 @@ impl Settings {
 
     pub fn required_output_dir(&self, flag: Option<String>) -> anyhow::Result<String> {
         let stored = || applied("default_output_dir", self.config.default_output_dir.clone());
-        required(flag.or_else(stored), "--output-dir", "output_dir")
+        self.required(flag.or_else(stored), "--output-dir", "output_dir")
+    }
+
+    /// Return the value, or an error that says how to give or store one.
+    fn required<T>(&self, value: Option<T>, source: &str, key: &str) -> anyhow::Result<T> {
+        value.ok_or_else(|| {
+            let action = format!("set default_{key} <PATH>");
+            let command = config_command(self.selected.as_deref(), &action);
+            // Without a configuration directory, the other commands ignore the file
+            let reuse = if self.file.is_none() && self.selected.is_some() {
+                " and use the same --config here"
+            } else {
+                ""
+            };
+            anyhow::anyhow!(
+                "Missing value: pass {source}, or store a default with `{command}`{reuse}"
+            )
+        })
     }
 
     pub fn private_key(&self) -> Option<String> {
@@ -305,14 +330,6 @@ fn key_or_env(
         return flag;
     }
     stored()
-}
-
-fn required<T>(value: Option<T>, source: &str, key: &str) -> anyhow::Result<T> {
-    value.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Missing value: pass {source}, or store a default with 'config set default_{key} <PATH>'"
-        )
-    })
 }
 
 /// Reject out-of-range values and make paths independent of the working directory.

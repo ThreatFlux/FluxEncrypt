@@ -22,8 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   up the file; they reported it as missing and succeeded. `config set` no longer
   replaces a file that it cannot parse with defaults, and limits
   `default_chunk_size` to the 1 MiB that v2 accepts.
-- The hints of `config show` and `config init` name the file of `--config`, quoted if
-  necessary: for PowerShell on Windows, and for a POSIX shell elsewhere.
+- The commands that `config show`, `config init` and the error for a missing key or
+  output directory suggest name the file of `--config`, quoted if necessary: for
+  PowerShell on Windows, and for a POSIX shell elsewhere.
 - `BatchProcessor::sequential` stops at the first failed file when
   `continue_on_error` is false. It went on and reported success. The error names
   the file; one from the system or another library is returned as it is, and the log
