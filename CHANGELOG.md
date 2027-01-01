@@ -70,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--continue-on-error` and `--flatten` accept `=true` or `=false`, so that they
   can override a stored setting.
 - The dependency requirements are raised to `subtle` 2.6.1, `serde_json` 1.0.158 and
-  `thiserror` 2.0.28. The SDK now uses `same-file` 1.0.6 to compare files.
+  `thiserror` 2.0.28. On Windows, the SDK now uses `same-file` 1.0.6 to compare files.
 
 ## [0.10.0]
 
