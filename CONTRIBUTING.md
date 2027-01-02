@@ -77,9 +77,10 @@ the release workflow derives the next version from them.
 Releases are automated. Do not bump the version by hand in a pull request.
 
 1. After CI and Security Audit pass on the current `main`, `auto-release.yml`
-   opens or refreshes a version bump pull request from `automation/release`. A
-   changed dependency requirement in a published crate leads to at least a patch
-   release.
+   opens or refreshes a version bump pull request from `automation/release`. It
+   moves the `Unreleased` entries of `CHANGELOG.md` into a dated section and gets
+   a comment with the CLI's version output before and after the bump. A changed
+   dependency requirement in a published crate leads to at least a patch release.
 2. An owner reviews and merges it. When CI and Security Audit pass on that exact
    merge commit, the workflow tags it, also if `main` has moved on by then.
 3. The tag starts `release.yml`, which builds the CLI for six targets, attaches
@@ -88,9 +89,9 @@ Releases are automated. Do not bump the version by hand in a pull request.
    crates.io are skipped. The tag also starts `docker.yml`, which tests, scans,
    signs and tags the container image.
 
-`release.yml` uses the matching `CHANGELOG.md` section as the release notes and
-falls back to the commit list, so add a section for a release that needs more
-than its commit subjects.
+`release.yml` uses that `CHANGELOG.md` section as the release notes. It lists the
+commits when nothing was under `Unreleased`, so add entries there for a change
+that needs more than its commit subject.
 
 To rehearse a release without tagging or publishing:
 

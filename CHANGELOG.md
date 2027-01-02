@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Some versions have no section here. [GitHub Releases](https://github.com/ThreatFlux/FluxEncrypt/releases) has the notes
+of those from 0.7.4 on. To see what changed in an earlier one, compare its tag with the
+one before, for example [0.7.2 with 0.7.3](https://github.com/ThreatFlux/FluxEncrypt/compare/v0.7.2...v0.7.3).
+
 ## [Unreleased]
 
 ## [0.10.3] - 2027-01-01

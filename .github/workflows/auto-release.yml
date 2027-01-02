@@ -110,7 +110,7 @@ jobs:
       actions: write  # Dispatches release workflows on the GITHUB_TOKEN path.
       contents: write  # Release commit, tag and GitHub Release.
       pull-requests: write  # Opens or refreshes the reviewed release pull request.
-    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@68e807e963b9ad8d5b026173f4960621b01c15d2  # v0.9.1
+    uses: ThreatFlux/github_actions/.github/workflows/reusable-auto-release.yml@354d17193cd5c03f77f194aa0e4b059f0031f4c8  # v0.10.0
     with:
       bump: ${{ github.event.inputs.version_bump || 'auto' }}
       # Repositories that use this crate only see a changed requirement once it is published.
@@ -118,6 +118,11 @@ jobs:
       # Only a manual dispatch can request a dry run; workflow_run always releases.
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       create-pr: true
+      changelog-file: CHANGELOG.md
+      release-pictures: |
+        fluxencrypt-cli --version
+        fluxencrypt-cli --config ./demo.toml config show
+      release-pictures-build: --package fluxencrypt-cli
       required-workflows: ci.yml,security.yml
       # The threatflux-automation App pushes the release tag, and an App push
       # starts release.yml and docker.yml through their `push: tags`
