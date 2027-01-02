@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["LINUX_ACCESS_ACL"],"enum":["LinuxAclPolicy"],"fn":["apply_linux_access_policy","copy_linux_access_with_policy","copy_linux_acl","copy_linux_owner_group","copy_unix_access","linux_access_matches","linux_acl_bytes","linux_acl_policy","linux_acl_supported","same_unix_access_metadata"]};
